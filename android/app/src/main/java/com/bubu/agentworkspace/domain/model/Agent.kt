@@ -100,7 +100,10 @@ data class Agent(
     /** Phase 3 WebView session status (only displayed when provider.isWebBased). */
     val webSessionStatus: WebSessionStatus = WebSessionStatus.LOGIN_REQUIRED,
     val isWebPaused: Boolean = false,
+    val isPinned: Boolean = false,
+    val tagsCsv: String = "",
 ) {
+    val tags: List<String> get() = tagsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
     val quotaRemaining: Long? get() = quotaLimit?.minus(quotaUsed)?.coerceAtLeast(0)
     val quotaFraction: Float? get() = quotaLimit?.let {
         if (it <= 0) null else (quotaUsed.toFloat() / it).coerceIn(0f, 1f)

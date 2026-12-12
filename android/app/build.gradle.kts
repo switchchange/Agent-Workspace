@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.5.3"
+        versionCode = 12
+        versionName = "1.6.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

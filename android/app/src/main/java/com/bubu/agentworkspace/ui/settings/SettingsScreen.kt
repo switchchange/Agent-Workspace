@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -76,6 +77,8 @@ fun SettingsScreen(
     val statusMessage by viewModel.statusMessage.collectAsState()
     val networkReport by viewModel.networkReport.collectAsState()
     val state by viewModel.state.collectAsState()
+    val powerReport by viewModel.powerReport.collectAsState()
+    val powerBusy by viewModel.powerBusy.collectAsState()
 
     // "system" follows the phone locale (Indonesian on Jimmy's phone).
     val isId = LanguageSettings.isIndonesian(state.language)
@@ -503,12 +506,41 @@ fun SettingsScreen(
             }
         }
 
+        // 7b. v1.6 Power: update check + diagnostics
+        item {
+            Card(Modifier.fillMaxWidth(), colors = translucentCardColors()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (isId) "Update & Diagnostik" else "Update & Diagnostics", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        if (isId) "Cek versi baru di GitHub Releases (unduh manual, tidak auto-install) dan periksa jaringan, penyimpanan, serta kesiapan API key tiap agen."
+                        else "Check GitHub Releases for a new version (manual download, never auto-install) and self-check network, storage, and each agent's API-key readiness.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { viewModel.checkForUpdate() },
+                            enabled = !powerBusy,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text(if (isId) "Cek Update" else "Check Update", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = { viewModel.runDiagnostics(context) },
+                            enabled = !powerBusy,
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text(if (isId) "Diagnostik" else "Diagnostics", maxLines = 1) }
+                    }
+                    powerReport?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+
         // 8. About (v1.2)
         item {
             Card(Modifier.fillMaxWidth(), colors = translucentCardColors()) {
                 Column(Modifier.padding(12.dp)) {
                     Text(if (isId) "Tentang" else "About", style = MaterialTheme.typography.titleMedium)
-                    Text(if (isId) "Agent Workspace v1.5.1" else "Agent Workspace v1.5.1", style = MaterialTheme.typography.bodyMedium)
+                    Text(if (isId) "Agent Workspace v1.6.0" else "Agent Workspace v1.6.0", style = MaterialTheme.typography.bodyMedium)
                     Text(if (isId) "Design by Jimmy x Muse" else "Design by Jimmy x Muse", style = MaterialTheme.typography.bodySmall)
                     Text("https://github.com/switchchange/Agent-Workspace", style = MaterialTheme.typography.bodySmall)
                 }

@@ -98,6 +98,8 @@ data class OfficeUiState(
      *  composer, so the next message goes to the agent with the most
      *  remaining quota. Null when no pick was made. */
     val smartSwitchMention: String? = null,
+    /** v1.6 Best-Quota Handoff prefill text for the composer. */
+    val handoffPrefill: String? = null,
     val currentRole: Role = Role.MEMBER,
     val currentUserId: String = "",
 )
@@ -157,6 +159,8 @@ class OfficeViewModel @Inject constructor(
                         canSelfApprove = entity.canSelfApprove,
                         webhookUrl = entity.webhookUrl,
                         hasApiKey = apiKeyStore.hasApiKey(entity.id),
+                        isPinned = entity.isPinned,
+                        tagsCsv = entity.tagsCsv,
                     )
                 }
                 val roomMembers = buildList {
@@ -960,6 +964,40 @@ class OfficeViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    /**
+     * v1.6 Best-Quota Handoff / Continue (muse-switcher concept):
+     * pick the best-quota agent and prefill the composer with the last
+     * messages as context, so work continues there without retyping.
+     */
+    fun bestQuotaHandoff() {
+        when (val pick = SmartSwitchUseCase.pickBest(_state.value.agents)) {
+            is SmartSwitchUseCase.Pick.AgentPick -> {
+                val recent = _state.value.messages.takeLast(8)
+                val context = recent.joinToString("\n") { "- ${it.senderName}: ${it.body.take(300)}" }
+                val prefill = "@${pick.agent.name} " + AppLanguage.t(
+                    "lanjutkan konteks percakapan ini:\n$context\n\nLanjutkan dari sini:",
+                    "continue this conversation context:\n$context\n\nContinue from here:",
+                )
+                _state.value = _state.value.copy(
+                    handoffPrefill = prefill,
+                    notice = AppLanguage.t(
+                        "↪ Handoff ke @${pick.agent.name} (kuota terbaik) — konteks ${recent.size} pesan terakhir sudah diisi, tinggal kirim",
+                        "↪ Handoff to @${pick.agent.name} (best quota) — last ${recent.size} messages prefilled, just send",
+                    ),
+                )
+            }
+            is SmartSwitchUseCase.Pick.NoQuotaData -> {
+                _state.value = _state.value.copy(
+                    notice = AppLanguage.t("Handoff: tidak ada agen dengan data kuota", "Handoff: no agent has quota data"),
+                )
+            }
+        }
+    }
+
+    fun clearHandoffPrefill() {
+        _state.value = _state.value.copy(handoffPrefill = null)
     }
 
     fun clearSmartSwitchMention() {

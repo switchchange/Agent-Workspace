@@ -92,7 +92,7 @@ import com.bubu.agentworkspace.data.local.entity.UserEntity
         ProxyPoolEntity::class,
         ScheduledNotificationEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -315,6 +315,14 @@ abstract class AppDatabase : RoomDatabase() {
                         "FOREIGN KEY(`skillId`) REFERENCES `skills`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)",
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_skills_skillId` ON `agent_skills` (`skillId`)")
+            }
+        }
+
+        /** v7 -> v8: v1.6 pin + tags on agents. Non-destructive. */
+        val MIGRATION_7_8: Migration = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE agents ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE agents ADD COLUMN tagsCsv TEXT NOT NULL DEFAULT ''")
             }
         }
 

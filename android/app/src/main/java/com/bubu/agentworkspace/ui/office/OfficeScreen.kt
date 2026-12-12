@@ -1,5 +1,8 @@
 package com.bubu.agentworkspace.ui.office
 
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -80,6 +83,48 @@ fun OfficeScreen(
     var showBroadcast by remember { mutableStateOf(false) }
     var showModeratorPicker by remember { mutableStateOf(false) }
     var ticketAttachment by remember { mutableStateOf<ComposerAttachment?>(null) }
+    var showExportDialog by remember { mutableStateOf(false) }
+    // v1.6 Quick Prompt Bar storage (local only).
+    val powerPrefs = remember { context.getSharedPreferences("power_features", android.content.Context.MODE_PRIVATE) }
+    var quickPrompts by remember {
+        mutableStateOf(
+            powerPrefs.getString("quick_prompts", null)?.lines()?.filter { it.isNotBlank() }
+                ?: listOf(
+                    "Ringkas | Ringkas percakapan ini jadi poin-poin penting.",
+                    "Lanjutkan | Lanjutkan pekerjaan terakhir dan laporkan progresnya.",
+                    "Cek | Periksa hasil terakhir, cari kesalahan, lalu perbaiki.",
+                    "Rencana | Buat rencana langkah demi langkah untuk tugas ini.",
+                ),
+        )
+    }
+    fun buildMarkdown(): String {
+        val channelName = selected?.name ?: "channel"
+        val sb = StringBuilder()
+        sb.append("# Agent Workspace — #").append(channelName).append("\n\n")
+        sb.append("Export: ").append(java.text.DateFormat.getDateTimeInstance().format(java.util.Date())).append("\n\n")
+        state.messages.forEach { m ->
+            sb.append("## ").append(m.senderName).append(" (").append(m.senderType).append(") — ")
+                .append(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(m.createdAtMillis))).append("\n\n")
+            sb.append(m.body).append("\n\n")
+            m.attachments.forEach { a ->
+                sb.append("- Lampiran: ").append(a.displayName ?: a.kind.name).append("\n")
+            }
+            if (m.attachments.isNotEmpty()) sb.append("\n")
+        }
+        sb.append("---\nDesign by Jimmy x Muse\n")
+        return sb.toString()
+    }
+    val exportDocLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown"),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(buildMarkdown().toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+    }
 
     val selected = state.channels.firstOrNull { it.id == state.selectedChannelId }
     val moderatorAgent = state.agents.firstOrNull { it.id == selected?.coManagerAgentId }
@@ -246,6 +291,15 @@ fun OfficeScreen(
                             onInsertMentionConsumed = { viewModel.clearSmartSwitchMention() },
                             quickMentions = quickMentions,
                             isIndonesian = isIndonesian,
+                            quickPrompts = quickPrompts,
+                            onQuickPromptsChange = { updated ->
+                                quickPrompts = updated
+                                powerPrefs.edit().putString("quick_prompts", updated.joinToString("\n")).apply()
+                            },
+                            insertText = state.handoffPrefill,
+                            onInsertTextConsumed = { viewModel.clearHandoffPrefill() },
+                            onBestQuotaHandoff = { viewModel.bestQuotaHandoff() },
+                            onExportMarkdown = { showExportDialog = true },
                             pendingAttachment = pendingAttachment ?: ticketAttachment,
                             onPendingAttachmentConsumed = {
                                 onPendingAttachmentConsumed()
@@ -322,6 +376,41 @@ fun OfficeScreen(
                 }
             }
         }
+    }
+
+    if (showExportDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = LocalDialogAlpha.current),
+            title = { Text(if (isIndonesian) "Export Chat Markdown" else "Export Chat as Markdown") },
+            text = {
+                Text(
+                    if (isIndonesian) "Export ${state.messages.size} pesan channel ini ke file .md. API key dan cookie tidak ikut."
+                    else "Export ${state.messages.size} messages from this channel to a .md file. API keys and cookies are never included.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showExportDialog = false
+                    exportDocLauncher.launch("agent-workspace-${selected?.name ?: "channel"}.md")
+                }) { Text(if (isIndonesian) "Simpan File" else "Save File") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showExportDialog = false
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "Agent Workspace #${selected?.name ?: "channel"}")
+                            putExtra(Intent.EXTRA_TEXT, buildMarkdown())
+                        }
+                        context.startActivity(Intent.createChooser(send, if (isIndonesian) "Bagikan Markdown" else "Share Markdown"))
+                    }) { Text(if (isIndonesian) "Bagikan" else "Share") }
+                    TextButton(onClick = { showExportDialog = false }) { Text(if (isIndonesian) "Batal" else "Cancel") }
+                }
+            },
+        )
     }
 
     // Compact-phone Channel switcher dialog/drawer

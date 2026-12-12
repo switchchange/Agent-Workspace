@@ -38,6 +38,9 @@ data class AgentEntity(
     val isModerator: Boolean = false,
     /** Enterprise v1.5: assigned proxy_pool id; null = per-agent proxy fields / direct. */
     val proxyId: String? = null,
+    /** v1.6 pin + tags (muse-switcher adoption): pinned agents sort first; tagsCsv comma-separated. */
+    val isPinned: Boolean = false,
+    val tagsCsv: String = "",
 )
 
 @Entity(tableName = "rooms")

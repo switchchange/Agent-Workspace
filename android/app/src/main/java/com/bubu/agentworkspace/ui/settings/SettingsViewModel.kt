@@ -84,6 +84,7 @@ class SettingsViewModel @Inject constructor(
 ) : ViewModel() {
 
     companion object {
+        const val APP_VERSION = "1.6.0"
         val KEY_LANGUAGE = LanguageSettings.LEGACY_LANGUAGE_KEY
         val KEY_MODE = stringPreferencesKey("workspace_mode")
         val KEY_REMOTE_URL = stringPreferencesKey("remote_server_url")
@@ -159,6 +160,104 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun hasRemotePin(): Boolean = apiKeyStore.hasApiKey(ROOM_PIN_KEYSTORE_ID)
+
+    // ---- v1.6: update check + diagnostics (muse-switcher concepts) ----
+    private val _powerReport = MutableStateFlow<String?>(null)
+    val powerReport: StateFlow<String?> = _powerReport.asStateFlow()
+    private val _powerBusy = MutableStateFlow(false)
+    val powerBusy: StateFlow<Boolean> = _powerBusy.asStateFlow()
+
+    private fun compareVersions(a: String, b: String): Int {
+        val pa = a.trim().trimStart('v').split(".").map { it.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
+        val pb = b.trim().trimStart('v').split(".").map { it.filter { c -> c.isDigit() }.toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val d = (pa.getOrElse(i) { 0 }).compareTo(pb.getOrElse(i) { 0 })
+            if (d != 0) return d
+        }
+        return 0
+    }
+
+    /** Check GitHub Releases for a newer version. Never auto-installs. */
+    fun checkForUpdate() {
+        if (_powerBusy.value) return
+        _powerBusy.value = true
+        _powerReport.value = AppLanguage.t("Memeriksa GitHub Releases…", "Checking GitHub Releases…")
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                runCatching {
+                    val client = okhttp3.OkHttpClient()
+                    val req = Request.Builder()
+                        .url("https://api.github.com/repos/switchchange/Agent-Workspace/releases/latest")
+                        .header("Accept", "application/vnd.github+json")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        when {
+                            resp.code == 404 -> AppLanguage.t(
+                                "Belum ada Release di GitHub. Versi terpasang v$APP_VERSION adalah yang terbaru dari build saat ini.",
+                                "No GitHub Release yet. Installed v$APP_VERSION is the current build.",
+                            )
+                            !resp.isSuccessful -> AppLanguage.t(
+                                "Cek update gagal: HTTP ${resp.code}",
+                                "Update check failed: HTTP ${resp.code}",
+                            )
+                            else -> {
+                                val json = JSONObject(resp.body?.string() ?: "{}")
+                                val tag = json.optString("tag_name").ifBlank { "?" }
+                                val url = json.optString("html_url")
+                                if (compareVersions(tag, APP_VERSION) > 0) {
+                                    AppLanguage.t(
+                                        "🆕 Versi baru $tag tersedia (terpasang v$APP_VERSION). Unduh manual di: $url",
+                                        "🆕 New version $tag available (installed v$APP_VERSION). Download manually at: $url",
+                                    )
+                                } else {
+                                    AppLanguage.t(
+                                        "✅ Sudah versi terbaru (v$APP_VERSION, release terakhir $tag).",
+                                        "✅ Already up to date (v$APP_VERSION, latest release $tag).",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }.getOrElse { e ->
+                    AppLanguage.t("Cek update gagal: ${e.message}", "Update check failed: ${e.message}")
+                }
+            }
+            _powerReport.value = report
+            _powerBusy.value = false
+        }
+    }
+
+    /** Self-check: network, storage, API-key presence (never values), version. */
+    fun runDiagnostics(context: Context) {
+        if (_powerBusy.value) return
+        _powerBusy.value = true
+        viewModelScope.launch {
+            val lines = mutableListOf<String>()
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+            val online = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            lines += (if (online) "✅ " else "❌ ") + AppLanguage.t("Jaringan: ", "Network: ") +
+                if (online) AppLanguage.t("terhubung internet", "internet connected") else AppLanguage.t("tidak ada internet", "no internet")
+            val stat = android.os.StatFs(context.filesDir.absolutePath)
+            val freeMb = stat.availableBytes / (1024 * 1024)
+            lines += (if (freeMb > 200) "✅ " else "⚠️ ") + AppLanguage.t("Penyimpanan bebas: $freeMb MB", "Free storage: $freeMb MB")
+            val agents = agentDao.allAgentsOnce()
+            val withKey = agents.count { apiKeyStore.hasApiKey(it.id) }
+            val web = agents.count { it.provider == "MUSE_WEB" }
+            lines += (if (agents.isNotEmpty()) "✅ " else "⚠️ ") + AppLanguage.t(
+                "Agen: ${agents.size} total, $withKey dengan API key, $web WebView (key tidak ditampilkan)",
+                "Agents: ${agents.size} total, $withKey with API key, $web WebView (keys never shown)",
+            )
+            agents.forEach { a ->
+                val ready = apiKeyStore.hasApiKey(a.id) || a.provider == "MUSE_WEB"
+                lines += (if (ready) "  ✅ " else "  ⚠️ ") + a.name + " (${a.provider}) — " +
+                    if (ready) AppLanguage.t("siap", "ready") else AppLanguage.t("belum ada API key", "no API key yet")
+            }
+            lines += "✅ " + AppLanguage.t("Versi aplikasi: v$APP_VERSION", "App version: v$APP_VERSION")
+            _powerReport.value = lines.joinToString("\n")
+            _powerBusy.value = false
+        }
+    }
 
     /**
      * Language (merged): writes the LanguageSettings key (`system | id | en`,

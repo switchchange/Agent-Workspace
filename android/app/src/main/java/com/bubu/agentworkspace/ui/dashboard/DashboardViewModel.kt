@@ -121,6 +121,24 @@ class DashboardViewModel @Inject constructor(
         }
     }
 
+    fun togglePin(agent: Agent) {
+        viewModelScope.launch {
+            agentDao.updatePinTags(agent.id, !agent.isPinned, agent.tagsCsv)
+            _message.value = AppLanguage.t(
+                if (!agent.isPinned) "📌 ${agent.name} disematkan di atas" else "📌 Sematan ${agent.name} dilepas",
+                if (!agent.isPinned) "📌 ${agent.name} pinned to top" else "📌 ${agent.name} unpinned",
+            )
+        }
+    }
+
+    fun setTags(agent: Agent, tagsCsv: String) {
+        viewModelScope.launch {
+            val clean = tagsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(", ")
+            agentDao.updatePinTags(agent.id, agent.isPinned, clean)
+            _message.value = AppLanguage.t("Tag ${agent.name}: ${clean.ifBlank { "—" }}", "Tags for ${agent.name}: ${clean.ifBlank { "—" }}")
+        }
+    }
+
     fun clearMessage() {
         _message.value = null
     }
@@ -450,5 +468,7 @@ class DashboardViewModel @Inject constructor(
             hasApiKey = hasKey,
             webSessionStatus = webStatus,
             isWebPaused = webPaused,
+            isPinned = isPinned,
+            tagsCsv = tagsCsv,
         )
 }

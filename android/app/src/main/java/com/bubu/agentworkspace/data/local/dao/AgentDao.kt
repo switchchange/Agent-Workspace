@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.Flow
 /** Agents / rooms / users — the parent tables every other feature FKs into. */
 @Dao
 interface AgentDao {
-    @Query("SELECT * FROM agents ORDER BY name ASC")
+    @Query("SELECT * FROM agents ORDER BY isPinned DESC, name ASC")
     fun allAgents(): Flow<List<AgentEntity>>
 
     @Query("SELECT * FROM agents ORDER BY name ASC")
@@ -61,6 +61,9 @@ interface AgentDao {
 
     @Query("UPDATE agents SET proxyId = NULL, proxyHost = NULL, proxyPort = NULL, proxyUsername = NULL, proxyUrl = NULL WHERE proxyId = :proxyId")
     suspend fun clearAgentsForProxy(proxyId: String)
+
+    @Query("UPDATE agents SET isPinned = :pinned, tagsCsv = :tagsCsv WHERE id = :agentId")
+    suspend fun updatePinTags(agentId: String, pinned: Boolean, tagsCsv: String)
 
     @Query("DELETE FROM agents")
     suspend fun deleteAll()

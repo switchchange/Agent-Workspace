@@ -27,6 +27,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -97,6 +100,13 @@ fun DashboardScreen(
     var agentToEdit by remember { mutableStateOf<Agent?>(null) }
     var agentToDelete by remember { mutableStateOf<Agent?>(null) }
     var showBroadcast by remember { mutableStateOf(false) }
+    var agentToTag by remember { mutableStateOf<Agent?>(null) }
+    var tagFilter by remember { mutableStateOf<String?>(null) }
+    val allTags = remember(agents) { agents.flatMap { it.tags }.distinct().sorted() }
+    val visibleAgents = remember(agents, tagFilter) {
+        val filtered = if (tagFilter == null) agents else agents.filter { tagFilter in it.tags }
+        filtered.sortedWith(compareByDescending<Agent> { it.isPinned }.thenBy { it.name.lowercase() })
+    }
 
     Box(modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
@@ -188,7 +198,30 @@ fun DashboardScreen(
             }
             Spacer(Modifier.height(4.dp))
         }
-        items(agents, key = { it.id }) { agent ->
+        if (allTags.isNotEmpty()) {
+            item {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = tagFilter == null,
+                        onClick = { tagFilter = null },
+                        label = { Text(if (isIndonesian) "Semua" else "All") },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    )
+                    allTags.forEach { tag ->
+                        FilterChip(
+                            selected = tagFilter == tag,
+                            onClick = { tagFilter = if (tagFilter == tag) null else tag },
+                            label = { Text("#$tag") },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        )
+                    }
+                }
+            }
+        }
+        items(visibleAgents, key = { it.id }) { agent ->
             AgentCard(
                 isIndonesian = isIndonesian,
                 agent = agent,
@@ -205,6 +238,8 @@ fun DashboardScreen(
                 },
                 onWebLogin = { viewModel.openWebLogin(agent) },
                 onToggleWebPause = { viewModel.toggleWebPause(agent) },
+                onTogglePin = { viewModel.togglePin(agent) },
+                onEditTags = { agentToTag = agent },
             )
         }
         if (agents.isEmpty()) {
@@ -305,6 +340,39 @@ fun DashboardScreen(
         )
     }
 
+    agentToTag?.let { agent ->
+        var tagsText by remember(agent.id) { mutableStateOf(agent.tagsCsv) }
+        AlertDialog(
+            onDismissRequest = { agentToTag = null },
+            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = LocalDialogAlpha.current),
+            title = { Text(if (isIndonesian) "Tag ${agent.name}" else "Tags for ${agent.name}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (isIndonesian) "Pisahkan dengan koma, mis. kerja, cepat, favorit. Tag bisa dipakai untuk filter di Dashboard."
+                        else "Separate with commas, e.g. work, fast, favorite. Tags filter the Dashboard.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = tagsText,
+                        onValueChange = { tagsText = it },
+                        label = { Text("Tag") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.setTags(agent, tagsText); agentToTag = null }) {
+                    Text(if (isIndonesian) "Simpan" else "Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { agentToTag = null }) { Text(if (isIndonesian) "Batal" else "Cancel") }
+            },
+        )
+    }
+
     agentToDelete?.let { agent ->
         AlertDialog(
             onDismissRequest = { agentToDelete = null },
@@ -335,6 +403,8 @@ private fun AgentCard(
     onLogout: () -> Unit,
     onWebLogin: () -> Unit = {},
     onToggleWebPause: () -> Unit = {},
+    onTogglePin: () -> Unit = {},
+    onEditTags: () -> Unit = {},
 ) {
     val pulse = rememberInfiniteTransition(label = "working-pulse")
     val pulseAlpha by pulse.animateFloat(
@@ -375,6 +445,15 @@ private fun AgentCard(
                         }
                     }
                     Text(agent.emailOrId, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (agent.isPinned || agent.tags.isNotEmpty()) {
+                        Text(
+                            (if (agent.isPinned) "📌 " else "") + agent.tags.joinToString(" ") { "#$it" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (agent.rolePrompt.isNotBlank()) {
                         Text(agent.rolePrompt, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
@@ -464,6 +543,22 @@ private fun AgentCard(
                     )
                 }
                 OutlinedButton(onClick = onPing, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Ping", maxLines = 1) }
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = onTogglePin, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                    Text(
+                        if (agent.isPinned) {
+                            if (isIndonesian) "📌 Lepas Sematan" else "📌 Unpin"
+                        } else {
+                            if (isIndonesian) "📌 Sematkan" else "📌 Pin"
+                        },
+                        maxLines = 1,
+                    )
+                }
+                OutlinedButton(onClick = onEditTags, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                    Text(if (isIndonesian) "🏷 Tag" else "🏷 Tags", maxLines = 1)
+                }
             }
             Spacer(Modifier.height(4.dp))
             val canLogout = agent.hasApiKey ||

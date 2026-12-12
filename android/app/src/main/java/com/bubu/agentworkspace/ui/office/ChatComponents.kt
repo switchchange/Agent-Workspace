@@ -8,10 +8,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -149,8 +151,17 @@ fun StickyComposer(
     onInsertMentionConsumed: () -> Unit = {},
     isIndonesian: Boolean = true,
     modifier: Modifier = Modifier,
+    /** v1.6 Quick Prompt Bar: "Label | prompt" entries, editable, stored locally by caller. */
+    quickPrompts: List<String> = emptyList(),
+    onQuickPromptsChange: (List<String>) -> Unit = {},
+    /** v1.6 Best-Quota Handoff prefill (full text), consumed once. */
+    insertText: String? = null,
+    onInsertTextConsumed: () -> Unit = {},
+    onBestQuotaHandoff: (() -> Unit)? = null,
+    onExportMarkdown: (() -> Unit)? = null,
 ) {
     var text by remember { mutableStateOf("") }
+    var showPromptEditor by remember { mutableStateOf(false) }
     var attachments by remember { mutableStateOf(emptyList<ComposerAttachment>()) }
     LaunchedEffect(pendingAttachment) {
         pendingAttachment?.let {
@@ -163,6 +174,12 @@ fun StickyComposer(
             val mention = "@$it "
             if (!text.contains(mention)) text += mention
             onInsertMentionConsumed()
+        }
+    }
+    LaunchedEffect(insertText) {
+        insertText?.let {
+            text = it
+            onInsertTextConsumed()
         }
     }
     Column(modifier.fillMaxWidth().padding(8.dp)) {
@@ -181,6 +198,29 @@ fun StickyComposer(
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
+        }
+        // v1.6 Quick Prompt Bar (muse-switcher concept): one tap fills
+        // the composer; ✎ edits the capsules (one per line, Label | prompt).
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            quickPrompts.forEach { entry ->
+                val label = entry.substringBefore("|").trim().ifBlank { entry.take(24) }
+                val prompt = entry.substringAfter("|", entry).trim()
+                AssistChip(
+                    onClick = {
+                        text = if (text.isBlank()) prompt else text.trimEnd() + " " + prompt
+                    },
+                    label = { Text("⚡ $label", maxLines = 1) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                )
+            }
+            AssistChip(
+                onClick = { showPromptEditor = true },
+                label = { Text(if (isIndonesian) "✎ Prompt Cepat" else "✎ Quick Prompts", maxLines = 1) },
+                modifier = Modifier.heightIn(min = 48.dp),
+            )
         }
         if (quickMentions.isNotEmpty()) {
             Row(
@@ -226,6 +266,16 @@ fun StickyComposer(
             onSmartSwitch?.let { switch ->
                 TextButton(onClick = switch) { Text("⚡ Smart Switch", maxLines = 1) }
             }
+            onBestQuotaHandoff?.let { handoff ->
+                TextButton(onClick = handoff) {
+                    Text(if (isIndonesian) "↪ Lanjut Kuota Terbaik" else "↪ Best-Quota Continue", maxLines = 1)
+                }
+            }
+            onExportMarkdown?.let { export ->
+                TextButton(onClick = export) {
+                    Text(if (isIndonesian) "⬇ Export .md" else "⬇ Export .md", maxLines = 1)
+                }
+            }
             // v1 bug (docs/10 §4.1): + Task with blank text added an empty
             // "Attached:" row. Disabled until there is draft text to turn
             // into a task, and guarded in the click handler too.
@@ -238,5 +288,38 @@ fun StickyComposer(
                 enabled = text.isNotBlank(),
             ) { Text(if (isIndonesian) "+ Tugas" else "+ Task", maxLines = 1) }
         }
+    }
+
+    if (showPromptEditor) {
+        var edited by remember(quickPrompts) { mutableStateOf(quickPrompts.joinToString("\n")) }
+        AlertDialog(
+            onDismissRequest = { showPromptEditor = false },
+            title = { Text(if (isIndonesian) "Prompt Cepat" else "Quick Prompts") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (isIndonesian) "Satu kapsul per baris, format: Label | isi prompt. Ketuk kapsul untuk mengisi kotak pesan."
+                        else "One capsule per line, format: Label | prompt text. Tap a capsule to fill the composer.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = edited,
+                        onValueChange = { edited = it },
+                        label = { Text("Label | Prompt") },
+                        minLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onQuickPromptsChange(edited.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(20))
+                    showPromptEditor = false
+                }) { Text(if (isIndonesian) "Simpan" else "Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPromptEditor = false }) { Text(if (isIndonesian) "Batal" else "Cancel") }
+            },
+        )
     }
 }
