@@ -32,6 +32,7 @@ import com.bubu.agentworkspace.domain.model.MentionKind
 import com.bubu.agentworkspace.domain.model.MentionTarget
 import com.bubu.agentworkspace.domain.model.OfficeChannel
 import com.bubu.agentworkspace.domain.model.Provider
+import com.bubu.agentworkspace.domain.model.WebSessionStatus
 import com.bubu.agentworkspace.domain.model.QuotedMessage
 import com.bubu.agentworkspace.domain.model.Role
 import com.bubu.agentworkspace.domain.model.Ticket
@@ -438,8 +439,13 @@ class OfficeViewModel @Inject constructor(
             }
             _state.value = _state.value.copy(replyToId = null, error = infoError)
             // @mention dispatch (v1.2 item 5): only the mentioned agents.
+            val isAllMention = resolution.targets.any { it.kind == MentionKind.ALL }
             val agentTargets = recipientAgentIds
                 .mapNotNull { id -> _state.value.agents.firstOrNull { it.id == id } }
+                .filter { agent ->
+                    !isAllMention || agent.hasApiKey ||
+                        (agent.provider.isWebBased && agent.webSessionStatus == WebSessionStatus.LOGGED_IN)
+                }
                 .take(10) // same cap as Broadcast (docs/03 §1)
             for (agent in agentTargets) {
                 workingTracker.markWaiting(agent.id)

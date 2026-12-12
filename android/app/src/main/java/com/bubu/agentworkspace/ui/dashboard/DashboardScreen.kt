@@ -656,6 +656,7 @@ private fun AgentFormDialog(
                             DropdownMenuItem(
                                 text = { Text("${p.displayLabel(isIndonesian)} (${defaultModelFor(p)})") },
                                 onClick = {
+                                    if (provider != p) modelName = ""
                                     provider = p
                                     if (p.isWebBased && webhookUrl.isBlank()) {
                                         webhookUrl = p.defaultEndpoint()
