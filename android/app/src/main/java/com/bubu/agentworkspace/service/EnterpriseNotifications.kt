@@ -94,22 +94,25 @@ object NotificationScheduler {
     }
 }
 
+@dagger.hilt.EntryPoint
+@dagger.hilt.InstallIn(dagger.hilt.components.SingletonComponent::class)
+interface BootReceiverEntryPoint {
+    fun scheduledNotificationDao(): com.bubu.agentworkspace.data.local.dao.ScheduledNotificationDao
+}
+
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val db = androidx.room.Room.databaseBuilder(
-                    context, AppDatabase::class.java, AppDatabase.DATABASE_NAME,
-                ).addMigrations(
-                    AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3, AppDatabase.MIGRATION_3_4,
-                    AppDatabase.MIGRATION_4_5, AppDatabase.MIGRATION_5_6, AppDatabase.MIGRATION_6_7,
-                ).build()
-                db.scheduledNotificationDao().enabledOnce()
+                val entryPoint = dagger.hilt.android.EntryPointAccessors.fromApplication(
+                    context.applicationContext,
+                    BootReceiverEntryPoint::class.java,
+                )
+                entryPoint.scheduledNotificationDao().enabledOnce()
                     .filter { it.repeatDaily || it.triggerAtMillis > System.currentTimeMillis() }
                     .forEach { NotificationScheduler.schedule(context, it) }
-                db.close()
             } catch (_: Exception) {
                 // Never crash the boot path.
             } finally {

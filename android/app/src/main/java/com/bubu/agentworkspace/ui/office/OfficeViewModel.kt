@@ -50,6 +50,7 @@ import com.bubu.agentworkspace.domain.usecase.WorkingTracker
 import com.bubu.agentworkspace.security.ApiKeyStore
 import com.bubu.agentworkspace.service.QueueWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.Job
@@ -103,6 +104,7 @@ data class OfficeUiState(
 
 @HiltViewModel
 class OfficeViewModel @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val messageDao: MessageDao,
     private val ticketDao: TicketDao,
     private val approverDao: TicketApproverDao,
@@ -185,6 +187,7 @@ class OfficeViewModel @Inject constructor(
                 domainAgents to roomMembers
             }.collect { (domainAgents, roomMembers) ->
                 _state.value = _state.value.copy(agents = domainAgents, members = roomMembers)
+                refreshWaitingNames()
             }
         }
         viewModelScope.launch {
@@ -210,28 +213,6 @@ class OfficeViewModel @Inject constructor(
                 if (validSelected != null && validSelected != activeCollectedChannelId) {
                     selectChannel(validSelected)
                 }
-            }
-        }
-        // Agents (for @mention resolution, approver pickers, waiting names).
-        viewModelScope.launch {
-            agentDao.allAgents().collect { entities ->
-                val agents = entities.map { entity ->
-                    Agent(
-                        id = entity.id,
-                        name = entity.name,
-                        emailOrId = entity.emailOrId,
-                        provider = runCatching { com.bubu.agentworkspace.domain.model.Provider.valueOf(entity.provider) }
-                            .getOrDefault(com.bubu.agentworkspace.domain.model.Provider.CUSTOM),
-                        status = runCatching { com.bubu.agentworkspace.domain.model.AgentStatus.valueOf(entity.status) }
-                            .getOrDefault(com.bubu.agentworkspace.domain.model.AgentStatus.OFFLINE),
-                        quotaLimit = entity.quotaLimit,
-                        quotaUsed = entity.quotaUsed,
-                        quotaResetsAtMillis = entity.quotaResetsAtMillis,
-                        lastSeenAtMillis = entity.lastSeenAtMillis,
-                    )
-                }
-                _state.value = _state.value.copy(agents = agents)
-                refreshWaitingNames()
             }
         }
         // Queue-status view (v1.2 item 2): live list of JobQueue items.
@@ -729,62 +710,9 @@ class OfficeViewModel @Inject constructor(
         }
     }
 
-    /** Enqueue an IN_PROGRESS or REVIEW ticket into the FIFO AI QueueWorker. */
-    fun queueTicketToAi(context: Context, ticketEntity: TicketEntity) {
-        viewModelScope.launch {
-            val now = System.currentTimeMillis()
-            val room = roomDao.byId(ticketEntity.roomId)
-            val stateEnum = runCatching { TicketState.valueOf(ticketEntity.state) }.getOrDefault(TicketState.OPEN)
-            val domainTicket = Ticket(
-                id = ticketEntity.id,
-                roomId = ticketEntity.roomId,
-                title = ticketEntity.title,
-                description = ticketEntity.description,
-                state = stateEnum,
-                assigneeId = ticketEntity.assigneeId,
-                assigneeType = ticketEntity.assigneeType,
-                createdById = ticketEntity.createdById,
-                isQueued = ticketEntity.isQueued,
-                queuedAtMillis = ticketEntity.queuedAtMillis,
-                createdAtMillis = ticketEntity.createdAtMillis,
-                updatedAtMillis = ticketEntity.updatedAtMillis,
-            )
-            val policy = ApprovalPolicy(
-                roomRequiresApproval = room?.requireApproval == true,
-                roomAllowsSelfApprove = false,
-                approverCanSelfApprove = false,
-            )
-            val isAdmin = canCreateChannel()
-            val delegated = isDelegatedApprover(ticketEntity.id, _state.value.currentUserId)
-            when (val res = ticketQueueUseCase.canQueue(domainTicket, policy, isApproved = isAdmin, isDelegatedApprover = delegated, nowMillis = now)) {
-                is TicketQueueUseCase.QueueResult.Rejected -> {
-                    _state.value = _state.value.copy(error = res.reason)
-                }
-                is TicketQueueUseCase.QueueResult.Queued -> {
-                    ticketDao.update(
-                        ticketEntity.copy(
-                            isQueued = true,
-                            queuedAtMillis = now,
-                            updatedAtMillis = now,
-                        ),
-                    )
-                    jobQueueDao.insert(
-                        JobQueueEntity(
-                            id = res.job.id,
-                            ticketId = res.job.ticketId,
-                            attempts = 0,
-                            maxAttempts = res.job.maxAttempts,
-                            status = res.job.status.name,
-                            createdAtMillis = now,
-                            updatedAtMillis = now,
-                        ),
-                    )
-                    auditLogger.log("ticket.queued", _state.value.currentUserId, ticketEntity.id, "ticket", "Tiket '${ticketEntity.title.take(45)}' dimasukkan ke antrean AI FIFO")
-                    _state.value = _state.value.copy(error = null)
-                    QueueWorker.enqueueNow(context)
-                }
-            }
-        }
+    /** Enqueue an IN_PROGRESS or REVIEW ticket into the FIFO AI QueueWorker (delegates to [queueTicket] so SafetyRules always apply). */
+    fun queueTicketToAi(@Suppress("UNUSED_PARAMETER") context: Context, ticketEntity: TicketEntity) {
+        queueTicket(ticketEntity)
     }
 
     suspend fun isDelegatedApprover(ticketId: String, userId: String): Boolean =
@@ -920,6 +848,7 @@ class OfficeViewModel @Inject constructor(
                     )
                     auditLogger.log("ticket.queued", _state.value.currentUserId, ticket.id, "ticket", "job=${result.job.id}")
                     _state.value = _state.value.copy(error = null, notice = AppLanguage.t("Tiket masuk antrean: ${ticket.title}", "Ticket queued: ${ticket.title}"))
+                    QueueWorker.enqueueNow(appContext)
                 }
             }
         }

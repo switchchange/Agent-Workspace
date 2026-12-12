@@ -40,6 +40,7 @@ import org.json.JSONObject
 class BackupManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val apiKeyStore: ApiKeyStore,
+    private val appDatabase: AppDatabase,
 ) {
     companion object {
         private const val MAGIC = "AWBK1"
@@ -49,7 +50,11 @@ class BackupManager @Inject constructor(
 
     private fun deriveKey(passphrase: String, salt: ByteArray): SecretKeySpec {
         val spec = PBEKeySpec(passphrase.toCharArray(), salt, ITERATIONS, 256)
-        val bytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        val bytes = try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
         return SecretKeySpec(bytes, "AES")
     }
 
@@ -57,13 +62,11 @@ class BackupManager @Inject constructor(
     suspend fun exportEncrypted(passphrase: String): ByteArray = withContext(Dispatchers.IO) {
         require(passphrase.length >= 8) { "passphrase_too_short" }
         val dbFile = context.getDatabasePath(AppDatabase.DATABASE_NAME)
-        // Flush WAL so the copied file is complete.
+        // Flush WAL via Room's live writable connection so the copied DB file is complete.
         runCatching {
-            val db = android.database.sqlite.SQLiteDatabase.openDatabase(
-                dbFile.path, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY,
-            )
-            db.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { it.moveToFirst() }
-            db.close()
+            appDatabase.openHelper.writableDatabase
+                .query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .use { it.moveToFirst() }
         }
         val bundle = JSONObject()
             .put("format", 1)
@@ -78,9 +81,9 @@ class BackupManager @Inject constructor(
     }
 
     /**
-     * Decrypt + restore. Replaces the Room DB file and re-encrypts every
-     * secret into THIS device's Keystore. Returns secret count.
-     * App should be restarted after a successful import.
+     * Decrypt + restore. Closes the active Room connection, replaces the DB file,
+     * and re-encrypts every secret into THIS device's Keystore. Returns secret count.
+     * App must be restarted after a successful import (caller must not write to Room afterwards).
      */
     suspend fun importEncrypted(data: ByteArray, passphrase: String): Int = withContext(Dispatchers.IO) {
         val magic = MAGIC.toByteArray()
@@ -100,6 +103,8 @@ class BackupManager @Inject constructor(
         val dbBytes = Base64.decode(bundle.getString("dbBase64"), Base64.NO_WRAP)
         val dbFile = context.getDatabasePath(AppDatabase.DATABASE_NAME)
         dbFile.parentFile?.mkdirs()
+        // Close the live Room instance before overwriting the underlying SQLite file.
+        runCatching { appDatabase.close() }
         // Remove WAL/SHM so the restored file is authoritative.
         File(dbFile.path + "-wal").delete()
         File(dbFile.path + "-shm").delete()
@@ -117,10 +122,23 @@ class BackupManager @Inject constructor(
                 val parts = raw.trim().split(":")
                 if (parts.size != 3) return null
                 val port = parts[1].toIntOrNull() ?: return null
+                if (port !in 1..65535) return null
                 if (parts[0].isBlank() || parts[2].length < 8) return null
                 return LanOffer(parts[0], port, parts[2])
             }
         }
+    }
+
+    private fun readBoundedToken(input: java.io.InputStream, maxBytes: Int = 256): String {
+        val buf = java.io.ByteArrayOutputStream()
+        var count = 0
+        while (count < maxBytes) {
+            val b = input.read()
+            if (b == -1 || b == '\n'.code) break
+            if (b != '\r'.code) buf.write(b)
+            count++
+        }
+        return buf.toString(Charsets.UTF_8.name()).trim()
     }
 
     fun localIpv4(): String? = runCatching {
@@ -140,6 +158,7 @@ class BackupManager @Inject constructor(
             val host = localIpv4() ?: return@withContext false
             val token = ByteArray(9).also { SecureRandom().nextBytes(it) }
                 .joinToString("") { "%02x".format(it) }
+            val expectedBytes = token.toByteArray(Charsets.UTF_8)
             ServerSocket(0).use { server ->
                 server.soTimeout = LAN_TIMEOUT_MS.toInt()
                 onOffer(LanOffer(host, server.localPort, token))
@@ -152,9 +171,9 @@ class BackupManager @Inject constructor(
                     }
                     socket.use { s ->
                         s.soTimeout = 15_000
-                        val reader = s.getInputStream().bufferedReader()
-                        val line = reader.readLine()?.trim().orEmpty()
-                        if (line == token) {
+                        val line = readBoundedToken(s.getInputStream())
+                        val receivedBytes = line.toByteArray(Charsets.UTF_8)
+                        if (java.security.MessageDigest.isEqual(receivedBytes, expectedBytes)) {
                             val out = s.getOutputStream()
                             out.write(bundle)
                             out.flush()

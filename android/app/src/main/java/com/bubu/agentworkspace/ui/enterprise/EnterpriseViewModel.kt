@@ -19,6 +19,7 @@ import com.bubu.agentworkspace.data.local.dao.ScheduledNotificationDao
 import com.bubu.agentworkspace.data.local.entity.AgentEntity
 import com.bubu.agentworkspace.data.local.entity.ProxyPoolEntity
 import com.bubu.agentworkspace.data.local.entity.ScheduledNotificationEntity
+import com.bubu.agentworkspace.di.AdapterRegistry
 import com.bubu.agentworkspace.domain.usecase.AuditLogger
 import com.bubu.agentworkspace.domain.usecase.SafetyRules
 import com.bubu.agentworkspace.security.ApiKeyStore
@@ -28,6 +29,7 @@ import com.bubu.agentworkspace.ui.settings.AppLanguage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.UUID
+import java.util.concurrent.Executor
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +37,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -72,6 +75,7 @@ class EnterpriseViewModel @Inject constructor(
     private val apiKeyStore: ApiKeyStore,
     private val backupManager: BackupManager,
     private val webViewSessionManager: WebViewSessionManager,
+    private val adapterRegistry: AdapterRegistry,
     private val auditLogger: AuditLogger,
     private val dataStore: DataStore<Preferences>,
 ) : ViewModel() {
@@ -82,22 +86,26 @@ class EnterpriseViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             combine(agentDao.allAgents(), proxyPoolDao.all(), notificationDao.all(), dataStore.data) { a, p, n, prefs ->
-                EnterpriseUiState(
-                    agents = a, proxies = p, notifications = n,
-                    autoApprove = prefs[EnterprisePrefs.AUTO_APPROVE] ?: false,
-                    dangerKeywordsCsv = prefs[EnterprisePrefs.DANGER_KEYWORDS]
-                        ?: SafetyRules.DEFAULT_DANGER_KEYWORDS.joinToString(", "),
-                    notice = _state.value.notice, error = _state.value.error,
-                    lanCode = _state.value.lanCode, cookieExport = _state.value.cookieExport,
-                    busy = _state.value.busy,
-                )
-            }.collect { _state.value = it }
+                Triple(a, p, n) to prefs
+            }.collect { (triple, prefs) ->
+                val (a, p, n) = triple
+                _state.update { cur ->
+                    cur.copy(
+                        agents = a,
+                        proxies = p,
+                        notifications = n,
+                        autoApprove = prefs[EnterprisePrefs.AUTO_APPROVE] ?: false,
+                        dangerKeywordsCsv = prefs[EnterprisePrefs.DANGER_KEYWORDS]
+                            ?: SafetyRules.DEFAULT_DANGER_KEYWORDS.joinToString(", "),
+                    )
+                }
+            }
         }
     }
 
-    private fun notice(msg: String) { _state.value = _state.value.copy(notice = msg, error = null, busy = false) }
-    private fun error(msg: String) { _state.value = _state.value.copy(error = msg, notice = null, busy = false) }
-    private fun busy() { _state.value = _state.value.copy(busy = true, error = null) }
+    private fun notice(msg: String) { _state.update { it.copy(notice = msg, error = null, busy = false) } }
+    private fun error(msg: String) { _state.update { it.copy(error = msg, notice = null, busy = false) } }
+    private fun busy() { _state.update { it.copy(busy = true, error = null) } }
 
     // ---- 1. Encrypted backup & LAN sync ----
     fun exportBackup(passphrase: String, write: (ByteArray) -> Unit) {
@@ -118,8 +126,9 @@ class EnterpriseViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching { backupManager.importEncrypted(data, passphrase) }
                 .onSuccess { count ->
-                    auditLogger.log("backup.imported", "owner", "", "backup", "secrets=$count")
-                    notice(AppLanguage.t("Backup dipulihkan ($count secret). Tutup & buka lagi aplikasi.", "Backup restored ($count secrets). Restart the app."))
+                    // Do NOT write to Room (auditLogger) here: AppDatabase was closed and
+                    // replaced on disk; writing would reopen/corrupt before process restart.
+                    notice(AppLanguage.t("Backup dipulihkan ($count secret). Tutup & buka lagi aplikasi sekarang.", "Backup restored ($count secrets). Restart the app now."))
                 }
                 .onFailure { error(AppLanguage.t("Import gagal: passphrase salah atau file bukan backup.", "Import failed: wrong passphrase or not a backup file.")) }
         }
@@ -131,10 +140,10 @@ class EnterpriseViewModel @Inject constructor(
             runCatching {
                 val bundle = backupManager.exportEncrypted(passphrase)
                 backupManager.serveLanOnce(bundle) { offer ->
-                    _state.value = _state.value.copy(lanCode = offer.code(), busy = false)
+                    _state.update { it.copy(lanCode = offer.code(), busy = false) }
                 }
             }.onSuccess { ok ->
-                _state.value = _state.value.copy(lanCode = null)
+                _state.update { it.copy(lanCode = null) }
                 auditLogger.log("backup.lan_host", "owner", "", "backup", if (ok) "sent" else "timeout")
                 if (ok) notice(AppLanguage.t("Bundle terkirim ke perangkat lain.", "Bundle sent to the other device."))
                 else error(AppLanguage.t("LAN sync berakhir (timeout/tidak ada Wi-Fi).", "LAN sync ended (timeout/no Wi-Fi)."))
@@ -197,20 +206,29 @@ class EnterpriseViewModel @Inject constructor(
     private fun proxyUrl(proxy: ProxyPoolEntity): String =
         (if (proxy.type == "SOCKS5") "socks5" else "http") + "://${proxy.host}:${proxy.port}"
 
-    /** Assign pool proxy to an agent: copies fields + password slot so AdapterFactory uses it. */
+    /** Assign pool proxy to an agent: copies fields + password slot and invalidates cached adapter. */
     fun assignProxy(agent: AgentEntity, proxy: ProxyPoolEntity?) {
         viewModelScope.launch {
             if (proxy == null) {
-                agentDao.updateProxyId(agent.id, null)
-                agentDao.updateProxy(agent.id, null, null, null)
+                agentDao.clearAgentProxy(agent.id)
                 apiKeyStore.deleteSecret("proxypass_${agent.id}")
+                adapterRegistry.unregister(agent.id)
+                auditLogger.log("proxy.unassigned", "owner", agent.id, "agent", "direct")
                 notice(AppLanguage.t("Proxy ${agent.name} dilepas (langsung).", "Proxy removed for ${agent.name} (direct)."))
             } else {
-                agentDao.updateProxyId(agent.id, proxy.id)
-                agentDao.updateProxy(agent.id, proxy.host, proxy.port, proxy.username)
-                agentDao.insert(agent.copy(proxyId = proxy.id, proxyHost = proxy.host, proxyPort = proxy.port,
-                    proxyUsername = proxy.username, proxyUrl = proxyUrl(proxy)))
-                apiKeyStore.loadSecret("proxypool_${proxy.id}")?.let { apiKeyStore.saveSecret("proxypass_${agent.id}", it) }
+                agentDao.insert(
+                    agent.copy(
+                        proxyId = proxy.id,
+                        proxyHost = proxy.host,
+                        proxyPort = proxy.port,
+                        proxyUsername = proxy.username,
+                        proxyUrl = proxyUrl(proxy),
+                    ),
+                )
+                val poolPass = apiKeyStore.loadSecret("proxypool_${proxy.id}")
+                if (poolPass != null) apiKeyStore.saveSecret("proxypass_${agent.id}", poolPass)
+                else apiKeyStore.deleteSecret("proxypass_${agent.id}")
+                adapterRegistry.unregister(agent.id)
                 auditLogger.log("proxy.assigned", "owner", agent.id, "agent", proxy.name.take(60))
                 notice(AppLanguage.t("Proxy ${proxy.name} dipasang ke ${agent.name}.", "Proxy ${proxy.name} assigned to ${agent.name}."))
             }
@@ -219,7 +237,12 @@ class EnterpriseViewModel @Inject constructor(
 
     fun deleteProxy(proxy: ProxyPoolEntity) {
         viewModelScope.launch {
-            agentDao.clearProxyId(proxy.id)
+            val affected = agentDao.allAgentsOnce().filter { it.proxyId == proxy.id }
+            agentDao.clearAgentsForProxy(proxy.id)
+            affected.forEach { a ->
+                apiKeyStore.deleteSecret("proxypass_${a.id}")
+                adapterRegistry.unregister(a.id)
+            }
             proxyPoolDao.delete(proxy)
             apiKeyStore.deleteSecret("proxypool_${proxy.id}")
             auditLogger.log("proxy.deleted", "owner", proxy.id, "proxy", proxy.name.take(60))
@@ -236,15 +259,18 @@ class EnterpriseViewModel @Inject constructor(
             error(AppLanguage.t("WebView di perangkat ini tidak mendukung ProxyController.", "This device's WebView does not support ProxyController.")); return
         }
         val controller = ProxyController.getInstance()
+        val directExecutor = Executor { it.run() }
         if (proxy == null) {
-            controller.clearProxyOverride({}, {})
-            notice(AppLanguage.t("Proxy WebView dimatikan.", "WebView proxy cleared."))
+            controller.clearProxyOverride(directExecutor) {
+                notice(AppLanguage.t("Proxy WebView dimatikan.", "WebView proxy cleared."))
+            }
         } else {
             val rule = "${if (proxy.type == "SOCKS5") "socks" else "http"}://${proxy.host}:${proxy.port}"
             val config = ProxyConfig.Builder().addProxyRule(rule).build()
-            controller.setProxyOverride(config, {}, {})
-            viewModelScope.launch { auditLogger.log("proxy.webview_applied", "owner", proxy.id, "proxy", proxy.name.take(60)) }
-            notice(AppLanguage.t("Proxy WebView aktif: ${proxy.name} (global selama agen aktif).", "WebView proxy active: ${proxy.name} (global while agent is active)."))
+            controller.setProxyOverride(config, directExecutor) {
+                viewModelScope.launch { auditLogger.log("proxy.webview_applied", "owner", proxy.id, "proxy", proxy.name.take(60)) }
+                notice(AppLanguage.t("Proxy WebView aktif: ${proxy.name} (global selama agen aktif).", "WebView proxy active: ${proxy.name} (global while agent is active)."))
+            }
         }
     }
 
@@ -257,13 +283,13 @@ class EnterpriseViewModel @Inject constructor(
                 error(AppLanguage.t("Tidak ada cookie aktif untuk ${agent.name}. Login dulu.", "No active cookies for ${agent.name}. Log in first."))
             } else {
                 auditLogger.log("cookie.exported", "owner", agent.id, "agent", "pairs=${header.count { it == '=' }}")
-                _state.value = _state.value.copy(cookieExport = header, busy = false)
+                _state.update { it.copy(cookieExport = header, busy = false) }
                 notice(AppLanguage.t("Cookie siap — sangat sensitif, jangan bagikan!", "Cookie ready — highly sensitive, do not share!"))
             }
         }
     }
 
-    fun clearCookieExport() { _state.value = _state.value.copy(cookieExport = null) }
+    fun clearCookieExport() { _state.update { it.copy(cookieExport = null) } }
 
     fun importCookie(agent: AgentEntity, header: String) {
         busy()
