@@ -98,7 +98,7 @@ fun OfficeScreen(
         )
     }
     fun buildMarkdown(): String {
-        val channelName = selected?.name ?: "channel"
+        val channelName = state.channels.firstOrNull { it.id == state.selectedChannelId }?.name ?: "channel"
         val sb = StringBuilder()
         sb.append("# Agent Workspace — #").append(channelName).append("\n\n")
         sb.append("Export: ").append(java.text.DateFormat.getDateTimeInstance().format(java.util.Date())).append("\n\n")
