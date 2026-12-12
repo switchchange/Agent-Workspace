@@ -17,6 +17,11 @@ interface AgentAdapter {
     suspend fun sendMessage(text: String): AdapterResult
     /** Lightweight liveness ping. Must NOT send a chat message. */
     suspend fun ping(): Boolean
+    /**
+     * Human-readable reason for the last ping failure (HTTP code + provider
+     * error message, sanitized — never a key). Null when unknown/success.
+     */
+    suspend fun pingErrorDetail(): String? = null
 }
 
 data class AdapterResult(
@@ -25,7 +30,7 @@ data class AdapterResult(
     val tokensIn: Long = 0,
     val tokensOut: Long = 0,
     val responseMillis: Long = 0,
-    val error: String? = null, // short error code only, e.g. "timeout" — never a key/body
+    val error: String? = null, // error code + sanitized provider message — never a key
     /** The agent's reply text (null when the call failed). Rendered in chat, never logged. */
     val text: String? = null,
 )

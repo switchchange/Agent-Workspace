@@ -1,5 +1,6 @@
 package com.bubu.agentworkspace.ai.adapter
 
+import android.util.Log
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.Dispatchers
@@ -26,12 +27,25 @@ class GeminiAdapter(
 ) : AgentAdapter {
 
     companion object {
-        const val DEFAULT_MODEL = "gemini-2.0-flash"
+        const val DEFAULT_MODEL = "gemini-3.8-flash"
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 
     private val cleanApiKey: String = apiKey.trim()
+
+    @Volatile private var lastPingError: String? = null
+
+    /** Parse provider error JSON into "HTTP 403 PERMISSION_DENIED: message" (no key). */
+    private fun describeHttpError(code: Int, body: String): String {
+        val detail = try {
+            val err = JSONObject(body).optJSONObject("error")
+            val status = err?.optString("status", "").orEmpty()
+            val message = err?.optString("message", "").orEmpty()
+            listOf(status, message).filter { it.isNotBlank() }.joinToString(": ")
+        } catch (_: Exception) { "" }
+        return if (detail.isBlank()) "HTTP $code" else "HTTP $code $detail"
+    }
     private val effectiveModel: String = model.trim().removePrefix("models/").ifEmpty { DEFAULT_MODEL }
 
     override suspend fun sendMessage(text: String): AdapterResult {
@@ -64,7 +78,7 @@ class GeminiAdapter(
             val elapsed = System.currentTimeMillis() - started
             if (code !in 200..299) {
                 usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
-                return AdapterResult(ok = false, responseMillis = elapsed, error = ProxyClientBuilder.classifyHttpError(code))
+                return AdapterResult(ok = false, responseMillis = elapsed, error = describeHttpError(code, responseBody))
             }
             val json = JSONObject(responseBody)
             val parts = json.optJSONArray("candidates")
@@ -119,18 +133,32 @@ class GeminiAdapter(
     }
 
     override suspend fun ping(): Boolean {
-        if (cleanApiKey.isEmpty()) return false
+        if (cleanApiKey.isEmpty()) { lastPingError = "API key kosong"; return false }
         return try {
             val request = Request.Builder()
                 .url("$BASE_URL/models?pageSize=1")
                 .addHeader("x-goog-api-key", cleanApiKey)
                 .get()
                 .build()
-            withContext(Dispatchers.IO) {
-                client.newCall(request).execute().use { response -> response.code in 200..299 }
+            val (code, body) = withContext(Dispatchers.IO) {
+                client.newCall(request).execute().use { response ->
+                    response.code to (response.body?.string().orEmpty())
+                }
             }
-        } catch (_: Exception) {
+            if (code in 200..299) {
+                lastPingError = null
+                true
+            } else {
+                lastPingError = describeHttpError(code, body)
+                Log.w("AgentWorkspace", "Gemini ping gagal agent=$agentId model=$effectiveModel: $lastPingError")
+                false
+            }
+        } catch (e: Exception) {
+            lastPingError = "Jaringan: ${e.javaClass.simpleName} ${e.message.orEmpty()}".trim()
+            Log.w("AgentWorkspace", "Gemini ping gagal agent=$agentId: $lastPingError")
             false
         }
     }
+
+    override suspend fun pingErrorDetail(): String? = lastPingError
 }

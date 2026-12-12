@@ -372,10 +372,13 @@ class DashboardViewModel @Inject constructor(
                     "✅ ${agent.name} (${agent.provider}) online & API key valid"
                 }
             } else {
+                val detail = adapter.pingErrorDetail()
                 agentDao.updateStatus(agent.id, AgentStatus.ERROR.name)
-                recordAudit(agent.id, agent.name, "agent.ping_failed", "Ping koneksi ${agent.name} gagal")
+                recordAudit(agent.id, agent.name, "agent.ping_failed", "Ping koneksi ${agent.name} gagal${detail?.let { ": $it" } ?: ""}")
                 _message.value = if (agent.provider.isWebBased) {
                     AppLanguage.t("⚠️ ${agent.name}: sesi web belum login / berakhir / dijeda", "⚠️ ${agent.name}: web session not logged in, expired, or paused")
+                } else if (detail != null) {
+                    "❌ ${agent.name}: $detail"
                 } else {
                     "❌ ${agent.name}: koneksi gagal atau API key ditolak"
                 }

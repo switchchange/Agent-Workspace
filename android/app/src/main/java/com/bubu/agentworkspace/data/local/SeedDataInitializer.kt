@@ -118,7 +118,7 @@ class SeedDataInitializer @Inject constructor(
                 quotaLimit = 150_000,
                 quotaUsed = 0,
                 rolePrompt = "Deep Researcher & Fact Checker",
-                modelName = "gemini-2.0-flash",
+                modelName = "gemini-3.8-flash",
             ),
             AgentEntity(
                 id = koderId,
@@ -147,7 +147,7 @@ class SeedDataInitializer @Inject constructor(
                 provider = Provider.GEMINI.name,
                 status = AgentStatus.OFFLINE.name,
                 rolePrompt = "Metrics & Data Analyst",
-                modelName = "gemini-2.0-flash",
+                modelName = "gemini-3.8-flash",
             ),
             AgentEntity(
                 id = "agent-qa",
