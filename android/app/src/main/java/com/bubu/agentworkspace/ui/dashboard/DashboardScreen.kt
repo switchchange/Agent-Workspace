@@ -414,7 +414,7 @@ private fun AgentCard(
         animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
         label = "working-alpha",
     )
-    Card(onClick = onOpenOffice, modifier = Modifier.fillMaxWidth(), colors = translucentCardColors()) {
+    Card(onClick = onOpen, modifier = Modifier.fillMaxWidth(), colors = translucentCardColors()) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 AvatarImage(
