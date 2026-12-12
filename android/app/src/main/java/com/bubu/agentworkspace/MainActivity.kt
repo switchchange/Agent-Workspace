@@ -522,6 +522,7 @@ private fun AppNav(
                 DashboardScreen(
                     viewModel = vm,
                     onOpenAgent = { navController.navigate("agent/$it") },
+                    onOpenOffice = { navController.navigate("office") { launchSingleTop = true } },
                     isIndonesian = isId,
                 )
             }

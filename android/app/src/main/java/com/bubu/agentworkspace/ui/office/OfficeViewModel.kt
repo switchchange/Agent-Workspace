@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bubu.agentworkspace.ai.adapter.AdapterFactory
+import com.bubu.agentworkspace.ai.webview.WebViewSessionManager
 import com.bubu.agentworkspace.data.local.SeedDataInitializer
 import com.bubu.agentworkspace.data.local.dao.AgentDao
 import com.bubu.agentworkspace.data.local.dao.JobQueueDao
@@ -59,7 +60,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -125,6 +136,7 @@ class OfficeViewModel @Inject constructor(
     private val ticketQueueUseCase: TicketQueueUseCase,
     private val seedDataInitializer: SeedDataInitializer,
     private val dataStore: DataStore<Preferences>,
+    private val webViewSessionManager: WebViewSessionManager,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(OfficeUiState())
@@ -141,7 +153,7 @@ class OfficeViewModel @Inject constructor(
             adapterFactory.restoreAll()
         }
         viewModelScope.launch {
-            combine(agentDao.allAgents(), userDao.allUsers()) { agentEntities, userEntities ->
+            combine(agentDao.allAgents(), userDao.allUsers(), webViewSessionManager.sessions) { agentEntities, userEntities, webSessions ->
                 val domainAgents = agentEntities.map { entity ->
                     Agent(
                         id = entity.id,
@@ -160,6 +172,8 @@ class OfficeViewModel @Inject constructor(
                         canSelfApprove = entity.canSelfApprove,
                         webhookUrl = entity.webhookUrl,
                         hasApiKey = apiKeyStore.hasApiKey(entity.id),
+                        webSessionStatus = webSessions[entity.id]?.effectiveStatus
+                            ?: WebSessionStatus.LOGIN_REQUIRED,
                         isPinned = entity.isPinned,
                         tagsCsv = entity.tagsCsv,
                     )
@@ -208,7 +222,11 @@ class OfficeViewModel @Inject constructor(
                     )
                 }
                 val currentSelected = _state.value.selectedChannelId
+                val remembered = runCatching {
+                    dataStore.data.map { it[stringPreferencesKey("office_last_channel")] }.first()
+                }.getOrNull()
                 val validSelected = currentSelected?.takeIf { id -> channels.any { it.id == id } }
+                    ?: remembered?.takeIf { id -> channels.any { it.id == id } }
                     ?: channels.firstOrNull { it.name == "general" }?.id
                     ?: channels.firstOrNull()?.id
                 _state.value = _state.value.copy(
@@ -260,6 +278,11 @@ class OfficeViewModel @Inject constructor(
 
     fun selectChannel(channelId: String) {
         activeCollectedChannelId = channelId
+        viewModelScope.launch {
+            runCatching {
+                dataStore.edit { it[stringPreferencesKey("office_last_channel")] = channelId }
+            }
+        }
         messagesJob?.cancel()
         ticketsJob?.cancel()
         _state.value = _state.value.copy(selectedChannelId = channelId, replyToId = null, error = null)
@@ -451,64 +474,17 @@ class OfficeViewModel @Inject constructor(
                 workingTracker.markWaiting(agent.id)
             }
             refreshWaitingNames()
-            for (agent in agentTargets) {
-                // v1.1: rebuild the adapter from Keystore if the registry is cold.
-                adapterFactory.ensureAdapter(agent.id)
-                val outcome = agentDispatch.dispatch(agent.id, channelId, "", trimmed)
-                val injected = when (outcome) {
-                    is AgentDispatch.Result.Delivered -> outcome.injectedEntryIds
-                    is AgentDispatch.Result.NoAdapter -> outcome.injectedEntryIds
-                    is AgentDispatch.Result.Failed -> outcome.injectedEntryIds
-                }
-                if (injected.isNotEmpty()) {
-                    auditLogger.log("knowledge.injected", _state.value.currentUserId, agent.id, "agent", "entries=${injected.size}")
-                }
-                when (outcome) {
-                    is AgentDispatch.Result.Delivered -> {
-                        auditLogger.log("mention.dispatch", _state.value.currentUserId, agent.id, "agent", "delivered")
-                        messageDao.insert(
-                            MessageEntity(
-                                id = UUID.randomUUID().toString(),
-                                roomId = channelId,
-                                senderId = agent.id,
-                                senderName = agent.name,
-                                senderType = "agent",
-                                body = outcome.text ?: "(agent replied with no text)",
-                                createdAtMillis = System.currentTimeMillis(),
-                            ),
-                        )
-                    }
-                    is AgentDispatch.Result.NoAdapter -> {
-                        auditLogger.log("mention.dispatch", _state.value.currentUserId, agent.id, "agent", "no_adapter")
-                        messageDao.insert(
-                            MessageEntity(
-                                id = UUID.randomUUID().toString(),
-                                roomId = channelId,
-                                senderId = "system",
-                                senderName = "System",
-                                senderType = "system",
-                                body = "no_adapter — agent ${agent.name} has no working adapter",
-                                createdAtMillis = System.currentTimeMillis(),
-                            ),
-                        )
-                    }
-                    is AgentDispatch.Result.Failed -> {
-                        auditLogger.log("mention.dispatch", _state.value.currentUserId, agent.id, "agent", "failed:${outcome.error}")
-                        messageDao.insert(
-                            MessageEntity(
-                                id = UUID.randomUUID().toString(),
-                                roomId = channelId,
-                                senderId = "system",
-                                senderName = "System",
-                                senderType = "system",
-                                body = "agent ${agent.name} failed: ${outcome.error}",
-                                createdAtMillis = System.currentTimeMillis(),
-                            ),
-                        )
-                    }
-                }
-                workingTracker.clearWaiting(agent.id)
-            }
+            // Parallel bounded dispatch (max 3), retry/backoff, quota
+            // fallback, and mention delegation with hop/visited guards.
+            val visited = agentTargets.map { it.id }.toMutableSet()
+            dispatchAgentsParallel(
+                channelId = channelId,
+                prompt = trimmed,
+                targets = agentTargets,
+                hop = 0,
+                visited = visited,
+                allowFallback = true,
+            )
             refreshWaitingNames()
 
             val infoError2 = if (resolution.unresolved.isNotEmpty()) {
@@ -520,6 +496,163 @@ class OfficeViewModel @Inject constructor(
             // (v1.2 path). The v1.1 dispatchToAgents() below is retained but
             // NOT called here — calling both would reply twice per agent.
         }
+    }
+
+
+    private suspend fun dispatchAgentsParallel(
+        channelId: String,
+        prompt: String,
+        targets: List<Agent>,
+        hop: Int,
+        visited: MutableSet<String>,
+        allowFallback: Boolean,
+    ) {
+        val semaphore = Semaphore(3)
+        val outcomes = coroutineScope {
+            targets.map { agent ->
+                async {
+                    semaphore.withPermit {
+                        agent to dispatchOneWithRetry(channelId, prompt, agent)
+                    }
+                }
+            }.awaitAll()
+        }
+        // Quota/503 fallback: one ready agent not already involved.
+        if (allowFallback) {
+            val failedQuota = outcomes.any { (_, outcome) ->
+                outcome is AgentDispatch.Result.Failed &&
+                    (outcome.error.contains("429") || outcome.error.contains("503") ||
+                        outcome.error.contains("RESOURCE_EXHAUSTED") || outcome.error.contains("timeout"))
+            }
+            if (failedQuota) {
+                val fallback = _state.value.agents.firstOrNull { candidate ->
+                    candidate.id !in visited &&
+                        (candidate.hasApiKey ||
+                            (candidate.provider.isWebBased &&
+                                candidate.webSessionStatus == WebSessionStatus.LOGGED_IN))
+                }
+                if (fallback != null) {
+                    visited += fallback.id
+                    workingTracker.markWaiting(fallback.id)
+                    refreshWaitingNames()
+                    dispatchOneWithRetry(
+                        channelId,
+                        prompt + "\n\n[Fallback kuota: agen sebelumnya gagal 429/503/timeout, tolong ambil alih tugas ini.]",
+                        fallback,
+                    )
+                    workingTracker.clearWaiting(fallback.id)
+                    refreshWaitingNames()
+                }
+            }
+        }
+        // Delegation: @NamaAgen inside an agent reply forwards the task.
+        if (hop < 2) {
+            val delegated = mutableListOf<Pair<Agent, String>>()
+            for ((agent, outcome) in outcomes) {
+                if (outcome !is AgentDispatch.Result.Delivered) continue
+                val reply = outcome.text.orEmpty()
+                for (candidate in _state.value.agents) {
+                    if (candidate.id == agent.id || candidate.id in visited) continue
+                    if (reply.contains("@" + candidate.name, ignoreCase = true)) {
+                        visited += candidate.id
+                        delegated += candidate to reply
+                    }
+                }
+            }
+            for ((candidate, reply) in delegated) {
+                workingTracker.markWaiting(candidate.id)
+                refreshWaitingNames()
+                dispatchAgentsParallel(
+                    channelId = channelId,
+                    prompt = "Delegasi dari agen lain:\n$reply\n\nTolong kerjakan bagianmu sesuai peranmu.",
+                    targets = listOf(candidate),
+                    hop = hop + 1,
+                    visited = visited,
+                    allowFallback = false,
+                )
+                workingTracker.clearWaiting(candidate.id)
+                refreshWaitingNames()
+            }
+        }
+    }
+
+    private suspend fun dispatchOneWithRetry(
+        channelId: String,
+        prompt: String,
+        agent: Agent,
+    ): AgentDispatch.Result {
+        adapterFactory.ensureAdapter(agent.id)
+        var outcome = agentDispatch.dispatch(agent.id, channelId, "", prompt)
+        var attempt = 1
+        while (outcome is AgentDispatch.Result.Failed && attempt < 3 &&
+            (outcome.error.contains("503") || outcome.error.contains("timeout") ||
+                outcome.error.contains("composer_not_found") ||
+                outcome.error.contains("webview_reply_not_verified"))
+        ) {
+            delay(1_500L * attempt)
+            attempt++
+            outcome = agentDispatch.dispatch(agent.id, channelId, "", prompt)
+        }
+        val injected = when (outcome) {
+            is AgentDispatch.Result.Delivered -> outcome.injectedEntryIds
+            is AgentDispatch.Result.NoAdapter -> outcome.injectedEntryIds
+            is AgentDispatch.Result.Failed -> outcome.injectedEntryIds
+        }
+        if (injected.isNotEmpty()) {
+            auditLogger.log("knowledge.injected", _state.value.currentUserId, agent.id, "agent", "entries=${injected.size}")
+        }
+        val now = System.currentTimeMillis()
+        when (outcome) {
+            is AgentDispatch.Result.Delivered -> {
+                auditLogger.log("mention.dispatch", _state.value.currentUserId, agent.id, "agent", "delivered")
+                agentDao.updateLastSeen(agent.id, now)
+                agentDao.updateStatus(agent.id, AgentStatus.IDLE.name)
+                messageDao.insert(
+                    MessageEntity(
+                        id = UUID.randomUUID().toString(),
+                        roomId = channelId,
+                        senderId = agent.id,
+                        senderName = agent.name,
+                        senderType = "agent",
+                        body = outcome.text ?: "(agent replied with no text)",
+                        createdAtMillis = now,
+                    ),
+                )
+            }
+            is AgentDispatch.Result.NoAdapter -> {
+                auditLogger.log("mention.dispatch", _state.value.currentUserId, agent.id, "agent", "no_adapter")
+                messageDao.insert(
+                    MessageEntity(
+                        id = UUID.randomUUID().toString(),
+                        roomId = channelId,
+                        senderId = "system",
+                        senderName = "System",
+                        senderType = "system",
+                        body = "no_adapter — agent ${agent.name} has no working adapter",
+                        createdAtMillis = now,
+                    ),
+                )
+            }
+            is AgentDispatch.Result.Failed -> {
+                auditLogger.log("mention.dispatch", _state.value.currentUserId, agent.id, "agent", "failed:${outcome.error}")
+                agentDao.updateLastSeen(agent.id, now)
+                agentDao.updateStatus(agent.id, AgentStatus.ERROR.name)
+                messageDao.insert(
+                    MessageEntity(
+                        id = UUID.randomUUID().toString(),
+                        roomId = channelId,
+                        senderId = "system",
+                        senderName = "System",
+                        senderType = "system",
+                        body = "agent ${agent.name} failed: ${outcome.error}",
+                        createdAtMillis = now,
+                    ),
+                )
+            }
+        }
+        workingTracker.clearWaiting(agent.id)
+        refreshWaitingNames()
+        return outcome
     }
 
     private fun dispatchToAgents(roomId: String, userMessage: String, agentIds: List<String>) {

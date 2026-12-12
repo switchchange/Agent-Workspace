@@ -82,6 +82,23 @@ object ProxyClientBuilder {
         }.getOrDefault(null to null)
     }
 
+    /** "HTTP 429 RESOURCE_EXHAUSTED: message" from provider JSON, never the key. */
+    fun describeHttpError(code: Int, body: String): String {
+        val detail = runCatching {
+            val root = org.json.JSONObject(body)
+            val err = root.optJSONObject("error")
+            val status = err?.optString("status").orEmpty()
+                .ifBlank { err?.optString("type").orEmpty() }
+                .ifBlank { err?.optString("code").orEmpty() }
+            val message = err?.optString("message").orEmpty()
+                .ifBlank { root.optString("message") }
+            listOf(status, message).filter { it.isNotBlank() }.joinToString(": ")
+        }.getOrDefault("")
+        val clean = detail.replace(Regex("(?i)(api[_-]?key|bearer)\\s*[:=]\\s*\\S+"), "$1=***")
+            .take(300)
+        return if (clean.isBlank()) "HTTP $code" else "HTTP $code $clean"
+    }
+
     fun classifyHttpError(code: Int): String = when {
         code == 401 || code == 403 -> "http_401"
         code == 407 -> "proxy_auth_required"

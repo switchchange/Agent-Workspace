@@ -70,7 +70,7 @@ private fun ChannelRow(channel: OfficeChannel, selected: Boolean, onClick: () ->
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(vertical = 8.dp, horizontal = 4.dp),
+            .padding(vertical = 14.dp, horizontal = 8.dp),
     ) {
         Text(
             text = (if (channel.isDm) "DM " else "# ") + channel.name,

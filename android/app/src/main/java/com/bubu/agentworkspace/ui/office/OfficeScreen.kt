@@ -256,12 +256,12 @@ fun OfficeScreen(
                 }
 
                 ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp, containerColor = Color.Transparent) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Chat") })
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Tasks") })
-                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text(if (isIndonesian) "Antrean" else "Queue") })
-                    Tab(selected = tab == 3, onClick = { tab = 3 }, text = { Text(if (isIndonesian) "Pengetahuan" else "Knowledge") })
-                    Tab(selected = tab == 4, onClick = { tab = 4 }, text = { Text(if (isIndonesian) "Kolaborasi" else "Collab") })
-                    Tab(selected = tab == 5, onClick = { tab = 5 }, text = { Text(if (isIndonesian) "Polling" else "Polls") })
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, modifier = Modifier.height(56.dp), text = { Text("Chat") })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, modifier = Modifier.height(56.dp), text = { Text("Tasks") })
+                    Tab(selected = tab == 2, onClick = { tab = 2 }, modifier = Modifier.height(56.dp), text = { Text(if (isIndonesian) "Antrean" else "Queue") })
+                    Tab(selected = tab == 3, onClick = { tab = 3 }, modifier = Modifier.height(56.dp), text = { Text(if (isIndonesian) "Pengetahuan" else "Knowledge") })
+                    Tab(selected = tab == 4, onClick = { tab = 4 }, modifier = Modifier.height(56.dp), text = { Text(if (isIndonesian) "Kolaborasi" else "Collab") })
+                    Tab(selected = tab == 5, onClick = { tab = 5 }, modifier = Modifier.height(56.dp), text = { Text(if (isIndonesian) "Polling" else "Polls") })
                 }
                 when (tab) {
                     0 -> Column(Modifier.weight(1f)) {

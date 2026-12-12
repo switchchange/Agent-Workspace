@@ -223,7 +223,7 @@ class SunoMediaAdapter(
             .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val taskId = json.optJSONObject("data")?.optString("taskId").orEmpty()
             .ifBlank { json.optString("task_id") }
             .ifBlank { json.optString("id") }
@@ -239,7 +239,7 @@ class SunoMediaAdapter(
             .get()
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val data = json.optJSONObject("data") ?: json
         val status = data.optString("status", "").uppercase()
         if (status in setOf("FAILED", "ERROR", "CREATE_TASK_FAILED", "GENERATE_AUDIO_FAILED", "SENSITIVE_WORD_ERROR")) {
@@ -366,7 +366,7 @@ class ElevenLabsMediaAdapter(
             .get()
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val state = json.optString("state", json.optString("status", "")).lowercase()
         if (state in setOf("failed", "error")) return PollOutcome.Failed("media_task_failed")
         val audioUrl = json.optString("audio_url").ifBlank { "$cleanBaseUrl/history/$encoded/audio" }
@@ -431,7 +431,7 @@ class LeonardoMediaAdapter(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val genId = json.optJSONObject("sdGenerationJob")?.optString("generationId").orEmpty()
             .ifBlank { json.optString("generationId") }
             .ifBlank { json.optString("id") }
@@ -445,7 +445,7 @@ class LeonardoMediaAdapter(
             .get()
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val gen = json.optJSONObject("generations_by_pk") ?: json
         val status = gen.optString("status", "").uppercase()
         if (status == "FAILED") return PollOutcome.Failed("media_task_failed")
@@ -516,7 +516,7 @@ class RunwayMediaAdapter(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val id = json.optString("id").ifBlank { json.optString("task_id") }
         return if (id.isNotBlank()) SubmitOutcome.AsyncTask(id) else SubmitOutcome.Failed("missing_task_id")
     }
@@ -529,7 +529,7 @@ class RunwayMediaAdapter(
             .get()
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         return when (json.optString("status", "").uppercase()) {
             "SUCCEEDED", "COMPLETED" -> {
                 val outArr = json.optJSONArray("output")
@@ -634,7 +634,7 @@ class KlingMediaAdapter(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val taskId = json.optJSONObject("data")?.optString("task_id").orEmpty()
             .ifBlank { json.optString("task_id") }
             .ifBlank { json.optString("id") }
@@ -649,7 +649,7 @@ class KlingMediaAdapter(
             .get()
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val data = json.optJSONObject("data") ?: json
         return when (data.optString("task_status", "").lowercase()) {
             "succeed", "succeeded", "completed" -> {
@@ -720,7 +720,7 @@ class LumaMediaAdapter(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val id = json.optString("id")
         return if (id.isNotBlank()) SubmitOutcome.AsyncTask(id) else SubmitOutcome.Failed("missing_task_id")
     }
@@ -732,7 +732,7 @@ class LumaMediaAdapter(
             .get()
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         return when (json.optString("state", "").lowercase()) {
             "completed" -> {
                 val assets = json.optJSONObject("assets")
@@ -812,7 +812,7 @@ class HeyGenMediaAdapter(
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return SubmitOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val videoId = json.optJSONObject("data")?.optString("video_id").orEmpty()
             .ifBlank { json.optString("video_id") }
         return if (videoId.isNotBlank()) SubmitOutcome.AsyncTask(videoId) else SubmitOutcome.Failed("missing_task_id")
@@ -826,7 +826,7 @@ class HeyGenMediaAdapter(
             .get()
             .build()
         val (code, json) = executeJson(req)
-        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.classifyHttpError(code))
+        if (code !in 200..299) return PollOutcome.Failed(ProxyClientBuilder.describeHttpError(code, json.toString()))
         val data = json.optJSONObject("data") ?: json
         return when (data.optString("status", "").lowercase()) {
             "completed", "success" -> {

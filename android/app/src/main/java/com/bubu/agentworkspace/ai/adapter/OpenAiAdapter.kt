@@ -71,7 +71,7 @@ class OpenAiAdapter(
             val elapsed = System.currentTimeMillis() - started
             if (code !in 200..299) {
                 usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
-                return AdapterResult(ok = false, responseMillis = elapsed, error = ProxyClientBuilder.classifyHttpError(code))
+                return AdapterResult(ok = false, responseMillis = elapsed, error = ProxyClientBuilder.describeHttpError(code, responseBody))
             }
             val json = JSONObject(responseBody)
             val reply = json.optJSONArray("choices")

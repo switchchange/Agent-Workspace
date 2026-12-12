@@ -12,6 +12,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -44,9 +49,24 @@ fun ChatMessageList(
     isIndonesian: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    LazyColumn(modifier) {
-        items(messages, key = { it.id }) { message ->
-            ChatBubble(message, onReply, onJumpToQuoted, onAck, isIndonesian)
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    }
+    Box(modifier) {
+        LazyColumn(state = listState, modifier = Modifier.fillMaxWidth()) {
+            items(messages, key = { it.id }) { message ->
+                ChatBubble(message, onReply, onJumpToQuoted, onAck, isIndonesian)
+            }
+        }
+        if (messages.size > 3) {
+            FloatingActionButton(
+                onClick = {
+                    scope.launch { listState.animateScrollToItem(messages.lastIndex) }
+                },
+                modifier = Modifier.padding(12.dp),
+            ) { Text("↓") }
         }
     }
 }
@@ -281,11 +301,12 @@ fun StickyComposer(
             // into a task, and guarded in the click handler too.
             TextButton(
                 onClick = {
-                    if (text.isNotBlank()) {
-                        attachments = attachments + ComposerAttachment(AttachmentKind.TASK, displayName = text.take(80))
+                    val title = text.trim().ifBlank {
+                        if (isIndonesian) "Tugas baru" else "New task"
                     }
+                    attachments = attachments + ComposerAttachment(AttachmentKind.TASK, displayName = title.take(80))
+                    if (text.isBlank()) text = title
                 },
-                enabled = text.isNotBlank(),
             ) { Text(if (isIndonesian) "+ Tugas" else "+ Task", maxLines = 1) }
         }
     }

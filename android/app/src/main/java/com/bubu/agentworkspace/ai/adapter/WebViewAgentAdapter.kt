@@ -73,7 +73,9 @@ class WebViewAgentAdapter(
             return AdapterResult(ok = false, error = "session_expired")
         }
 
-        val fullPrompt = buildEffectivePrompt(text)
+        val marker = "AW-" + java.util.UUID.randomUUID().toString().take(8).uppercase()
+        val fullPrompt = buildEffectivePrompt(text) +
+            "\n\n[Penanda verifikasi $marker: akhiri jawabanmu dengan baris persis: $marker]" 
         if (fullPrompt.isBlank()) {
             return AdapterResult(ok = false, error = "empty_prompt")
         }
@@ -81,10 +83,10 @@ class WebViewAgentAdapter(
         return sessionManager.mutexForAgent(agentId).withLock {
             if (!sessionManager.isMultiProfileSupported()) {
                 sessionManager.fallbackCookieMutex.withLock {
-                    executeWebTurn(fullPrompt, session.chatUrl, started, useFallbackSwap = true)
+                    executeWebTurn(fullPrompt, session.chatUrl, started, useFallbackSwap = true, marker = marker)
                 }
             } else {
-                executeWebTurn(fullPrompt, session.chatUrl, started, useFallbackSwap = false)
+                executeWebTurn(fullPrompt, session.chatUrl, started, useFallbackSwap = false, marker = marker)
             }
         }
     }
@@ -94,6 +96,7 @@ class WebViewAgentAdapter(
         targetUrl: String,
         startedMillis: Long,
         useFallbackSwap: Boolean,
+        marker: String,
     ): AdapterResult {
         return try {
             if (useFallbackSwap) {
@@ -103,8 +106,27 @@ class WebViewAgentAdapter(
                 sessionManager.withHeadlessWebView(agentId) { webView ->
                     ensureChatPageLoaded(webView, targetUrl)
 
-                    // 1. Check if session redirected to login / auth wall
-                    val stateJson = evalJson(webView, buildInspectPageJs())
+                    // 1. Wait for SPA hydration: baseline must be stable and
+                    // composer present, otherwise an old message appearing
+                    // late looks like a new reply (the "nyasar" bug).
+                    var stateJson = evalJson(webView, buildInspectPageJs())
+                    var stableBaseline = 0
+                    var baselineKey = ""
+                    var waitedMs = 0L
+                    while (waitedMs < 12_000L) {
+                        if (stateJson.optBoolean("loginWall", false)) break
+                        val key = stateJson.optInt("messageCount", 0).toString() + "|" +
+                            stateJson.optString("lastText", "").hashCode().toString()
+                        if (stateJson.optBoolean("hasComposer", false) && key == baselineKey) {
+                            stableBaseline++
+                            if (stableBaseline >= 2) break
+                        } else {
+                            baselineKey = key
+                            stableBaseline = 0
+                        }
+                        delay(700L); waitedMs += 700L
+                        stateJson = evalJson(webView, buildInspectPageJs())
+                    }
                     if (stateJson.optBoolean("loginWall", false)) {
                         sessionManager.markSessionExpired(agentId)
                         return@withHeadlessWebView AdapterResult(
@@ -116,8 +138,18 @@ class WebViewAgentAdapter(
                     val baselineCount = stateJson.optInt("messageCount", 0)
                     val baselineLastText = stateJson.optString("lastText", "")
 
-                    // 2. Inject prompt into composer and click Send / press Enter
-                    val injected = evalJson(webView, buildSubmitPromptJs(prompt))
+                    // 2. Inject prompt; composer_not_found -> reload + retry (max 3).
+                    var injected = evalJson(webView, buildSubmitPromptJs(prompt))
+                    var submitAttempts = 1
+                    while (!injected.optBoolean("ok", false) &&
+                        injected.optString("error", "") == "composer_not_found" &&
+                        submitAttempts < 3
+                    ) {
+                        withContext(Dispatchers.Main) { webView.reload() }
+                        delay(2_500L)
+                        submitAttempts++
+                        injected = evalJson(webView, buildSubmitPromptJs(prompt))
+                    }
                     if (!injected.optBoolean("ok", false)) {
                         val errCode = injected.optString("error", "composer_not_found")
                         if (errCode == "session_expired") {
@@ -148,8 +180,8 @@ class WebViewAgentAdapter(
                         val latest = poll.optString("lastText", "").trim()
                         val streaming = poll.optBoolean("streaming", false)
                         val hasNewReply = latest.isNotEmpty() &&
-                            latest != prompt.trim() &&
-                            (count > baselineCount || (latest != baselineLastText && latest.length >= 2))
+                            latest.contains(marker) &&
+                            (count > baselineCount || latest != baselineLastText)
 
                         if (hasNewReply) {
                             if (latest == lastCandidate && !streaming) {
@@ -157,11 +189,12 @@ class WebViewAgentAdapter(
                                 if (stableTicks >= STABLE_TICKS_REQUIRED) {
                                     val elapsed = System.currentTimeMillis() - startedMillis
                                     val estIn = (prompt.length / 4L).coerceAtLeast(1L)
-                                    val estOut = (latest.length / 4L).coerceAtLeast(1L)
+                                    val cleanReply = latest.replace(marker, "").trim()
+                                    val estOut = (cleanReply.length / 4L).coerceAtLeast(1L)
                                     return@withHeadlessWebView AdapterResult(
                                         ok = true,
-                                        replyText = latest,
-                                        text = latest,
+                                        replyText = cleanReply,
+                                        text = cleanReply,
                                         tokensIn = estIn,
                                         tokensOut = estOut,
                                         responseMillis = elapsed,
@@ -185,7 +218,7 @@ class WebViewAgentAdapter(
             val elapsed = System.currentTimeMillis() - startedMillis
             if (timedResult == null) {
                 usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
-                AdapterResult(ok = false, responseMillis = elapsed, error = "timeout")
+                AdapterResult(ok = false, responseMillis = elapsed, error = "webview_reply_not_verified_timeout")
             } else if (timedResult.ok) {
                 usageRecorder.record(
                     agentId,
@@ -292,7 +325,7 @@ class WebViewAgentAdapter(
             );
             var isAuthPath = /\/(login|signin|sign-in|auth|oauth)(\b|\/|\?)/.test(href);
             if ((hasPassword && !composer) || (isAuthPath && !composer)) {
-              return JSON.stringify({ loginWall: true, messageCount: 0, lastText: '', streaming: false });
+              return JSON.stringify({ loginWall: true, messageCount: 0, lastText: '', streaming: false, hasComposer: false });
             }
             var selectors = [
               '[data-message-author-role="assistant"]',
@@ -325,10 +358,11 @@ class WebViewAgentAdapter(
               loginWall: false,
               messageCount: nodes.length,
               lastText: lastText,
-              streaming: !!stopBtn
+              streaming: !!stopBtn,
+              hasComposer: !!composer
             });
           } catch (e) {
-            return JSON.stringify({ loginWall: false, messageCount: 0, lastText: '', streaming: false });
+            return JSON.stringify({ loginWall: false, messageCount: 0, lastText: '', streaming: false, hasComposer: false });
           }
         })();
     """.trimIndent()

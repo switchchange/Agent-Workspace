@@ -76,6 +76,7 @@ fun DashboardScreen(
     viewModel: DashboardViewModel,
     onOpenAgent: (String) -> Unit,
     onLogoutAgent: (String) -> Unit = {},
+    onOpenOffice: () -> Unit = {},
     isIndonesian: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
@@ -183,7 +184,7 @@ fun DashboardScreen(
             }
             if (pendingCount > 0) {
                 Spacer(Modifier.height(8.dp))
-                Card(Modifier.fillMaxWidth(), colors = translucentCardColors()) {
+                Card(onClick = onOpenOffice, modifier = Modifier.fillMaxWidth(), colors = translucentCardColors()) {
                     Text(
                         if (isIndonesian) "$pendingCount tiket menunggu review / tindakan"
                         else "$pendingCount tasks waiting for review / action",
@@ -413,7 +414,7 @@ private fun AgentCard(
         animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
         label = "working-alpha",
     )
-    Card(Modifier.fillMaxWidth(), colors = translucentCardColors()) {
+    Card(onClick = onOpenOffice, modifier = Modifier.fillMaxWidth(), colors = translucentCardColors()) {
         Column(Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 AvatarImage(
