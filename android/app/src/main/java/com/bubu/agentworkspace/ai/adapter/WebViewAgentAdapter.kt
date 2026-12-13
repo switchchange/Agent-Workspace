@@ -245,9 +245,14 @@ class WebViewAgentAdapter(
                             }
                             val reply = cleanReply(poll.optString("replyText", ""), marker)
                             val streaming = poll.optBoolean("streaming", false)
-                            if (reply.isNotBlank() && reply == lastText && !streaming) {
+                            if (reply.isNotBlank() && reply == lastText) {
                                 if (stableSince == 0L) stableSince = System.currentTimeMillis()
-                                if (System.currentTimeMillis() - stableSince >= STABLE_MILLIS) {
+                                val stableFor = System.currentTimeMillis() - stableSince
+                                // Done: stable 2.5s + indicator gone, or
+                                // stable 10s even if a stale streaming
+                                // indicator never clears (observed on
+                                // some sessions: false stream timeouts).
+                                if ((!streaming && stableFor >= STABLE_MILLIS) || stableFor >= 10_000L) {
                                     val elapsed = System.currentTimeMillis() - startedMillis
                                     return@withHeadlessWebView AdapterResult(
                                         ok = true,
@@ -415,7 +420,7 @@ class WebViewAgentAdapter(
               'textarea:not([disabled]), div[contenteditable="true"], [role="textbox"]'
             );
             var hasPassword = !!document.querySelector('input[type="password"]');
-            var isAuthPath = /\/(login|signin|sign-in|auth|oauth)(\b|\/|\?)/.test(lower);
+            var isAuthPath = /\/(login|signin|sign-in|auth|oauth|access|verification)(\b|\/|\?)/.test(lower);
             var isAuthWall = !composer && (hasPassword || isAuthPath ||
               /login|sign in|masuk/i.test((location.pathname || '') + ' ' + (document.title || '')));
             var hasBlockingModal = !!document.querySelector('[role="dialog"], .modal, [data-state="open"]');
