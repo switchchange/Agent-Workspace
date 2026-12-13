@@ -63,7 +63,7 @@ class WebViewSessionManager @Inject constructor(
     companion object {
         const val IDLE_EVICT_MILLIS = 120_000L
         /** v1.7.1 lazy pool: at most 2 headless WebViews alive at once. */
-        const val MAX_LIVE_WEBVIEWS = 2
+        const val MAX_LIVE_WEBVIEWS = 2 // v1.7.4 warm pool 2 (Carbon: aman RAM 4GB; semaphore WebView 2, fallback cookie-swap tetap serial)
         /** v1.7.1 circuit breaker: 2 consecutive failures -> 5 min pause. */
         const val BREAKER_FAILURES = 2
         const val BREAKER_PAUSE_MILLIS = 5 * 60_000L
@@ -383,7 +383,13 @@ class WebViewSessionManager @Inject constructor(
     }
 
     private fun createHeadlessEntryMain(agentId: String): ManagedHeadlessEntry {
-        val wv = WebView(appContext)
+        // v1.7.4 (Carbon): refuse background visibility while pooled,
+        // so Chromium does not freeze timers/streaming for warm slots.
+        val wv = object : WebView(appContext) {
+            override fun onWindowVisibilityChanged(visibility: Int) {
+                super.onWindowVisibilityChanged(View.VISIBLE)
+            }
+        }
         configureIsolatedWebView(agentId, wv)
         wv.visibility = View.VISIBLE
         wv.alpha = 0.01f

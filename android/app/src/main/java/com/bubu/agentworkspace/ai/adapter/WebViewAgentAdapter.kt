@@ -222,6 +222,8 @@ class WebViewAgentAdapter(
                         var ackMaxReplyLen = 0
                         var acked = false
                         var anchorSeen = false
+                        var anchorInComposer = false
+                        var sendRetries = 0
                         while (System.currentTimeMillis() < ackDeadline) {
                             delay(POLL_INTERVAL_MILLIS)
                             ackPolls++
@@ -231,6 +233,22 @@ class WebViewAgentAdapter(
                                 return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
                             }
                             anchorSeen = poll.optBoolean("anchorFound", false)
+                            anchorInComposer = poll.optBoolean("anchorInComposer", false)
+                            // v1.7.4 fase verify (konsep broadcast
+                            // detect-insert-send-verify): marker masih
+                            // di composer = prompt BELUM terkirim
+                            // (innerText lama tak memicu React / tombol
+                            // send belum aktif). Klik send lagi, jangan
+                            // insert ulang, maks 2x.
+                            if (anchorInComposer && !anchorSeen &&
+                                !poll.optBoolean("streaming", false) &&
+                                poll.optString("replyText", "").isBlank() &&
+                                System.currentTimeMillis() - ackStarted > 4_000L &&
+                                sendRetries < 2
+                            ) {
+                                sendRetries++
+                                evalJson(webView, buildSendOnlyJs())
+                            }
                             ackMaxReplyLen = maxOf(ackMaxReplyLen, poll.optString("replyText", "").length)
                             if (anchorSeen &&
                                 (poll.optBoolean("streaming", false) ||
@@ -247,7 +265,7 @@ class WebViewAgentAdapter(
                             continue
                         }
                         if (!acked && !anchorSeen) {
-                            return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (ack) [telemetri ackMs=${System.currentTimeMillis() - ackStarted} polls=$ackPolls maxReplyLen=$ackMaxReplyLen anchor=$anchorSeen]")
+                            return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (ack) [telemetri ackMs=${System.currentTimeMillis() - ackStarted} polls=$ackPolls maxReplyLen=$ackMaxReplyLen anchor=$anchorSeen anchorInComposer=$anchorInComposer sendRetries=$sendRetries]")
                         }
                         // Phase 2: streaming, 800ms poll, 120s hard cap,
                         // done = stable 2.5s + generating indicator gone.
@@ -482,31 +500,65 @@ class WebViewAgentAdapter(
               '[class*="bot-message" i]',
               '.prose',
               'main article',
-              '[class*="message-content" i]'
+              '[class*="message-content" i]',
+              '[data-testid*="message" i]',
+              '[class*="markdown" i]'
             ];
-            var nodes = [];
+            // v1.7.4: union of all candidate selectors (dedup), not
+            // first-match-only: muse.ai markup mixes .prose inside
+            // message containers, first-match could pick stale nodes.
+            var nodeSet = [];
             for (var i = 0; i < selectors.length; i++) {
               var found = document.querySelectorAll(selectors[i]);
-              if (found && found.length > 0) {
-                nodes = Array.prototype.slice.call(found);
-                break;
+              for (var fi = 0; fi < found.length; fi++) {
+                if (nodeSet.indexOf(found[fi]) < 0) nodeSet.push(found[fi]);
               }
             }
+            nodeSet.sort(function(a, b) {
+              var pos = a.compareDocumentPosition(b);
+              if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+              if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+              return 0;
+            });
+            var nodes = nodeSet;
             var lastText = '';
             if (nodes.length > 0) {
               var lastNode = nodes[nodes.length - 1];
               lastText = (lastNode.innerText || lastNode.textContent || '').trim();
             }
-            // Find anchor: text node containing marker -> its element.
+            // Find anchor: marker text OUTSIDE the composer. A marker
+            // still inside textarea/contenteditable means the prompt
+            // was never sent (v1.7.3 stream-empty root cause class):
+            // report anchorInComposer separately, never as ack.
             var anchor = null;
+            var anchorInComposer = false;
+            function inComposer(el) {
+              var n = el;
+              while (n) {
+                var tag = (n.tagName || '').toLowerCase();
+                if (tag === 'textarea' || tag === 'input' ||
+                    n.isContentEditable ||
+                    (n.getAttribute && n.getAttribute('role') === 'textbox')) return true;
+                n = n.parentElement;
+              }
+              return false;
+            }
             if (document.body) {
               var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
               var tn;
               while ((tn = walker.nextNode())) {
                 if (tn.nodeValue && tn.nodeValue.indexOf(marker) >= 0) {
-                  anchor = tn.parentElement;
-                  break;
+                  if (inComposer(tn.parentElement)) { anchorInComposer = true; }
+                  else if (!anchor) { anchor = tn.parentElement; }
                 }
+              }
+              // contenteditable value may not surface as a text node
+              // in every engine: also check composer values directly.
+              var comps = document.querySelectorAll(
+                'textarea, [contenteditable="true"], [role="textbox"]');
+              for (var ci = 0; ci < comps.length; ci++) {
+                var cv = comps[ci].value || comps[ci].innerText || '';
+                if (cv.indexOf(marker) >= 0) anchorInComposer = true;
               }
             }
             var replyText = '';
@@ -537,19 +589,31 @@ class WebViewAgentAdapter(
               loginWall: !!isAuthWall,
               messageCount: nodes.length,
               lastText: lastText,
-              anchorFound: !!anchor,
+              anchorFound: !!anchor, anchorInComposer: anchorInComposer, visibility: document.visibilityState || '', innerWidth: window.innerWidth || 0,
               replyText: replyText,
               streaming: !!stopBtn
             });
           } catch (e) {
             return JSON.stringify({ url: '', readyState: '', hasComposer: false, isAuthWall: false,
               hasBlockingModal: false, loginWall: false, messageCount: 0, lastText: '',
-              anchorFound: false, replyText: '', streaming: false });
+              anchorFound: false, anchorInComposer: false, replyText: '', streaming: false });
           }
         })();
         """.trimIndent()
     }
 
+    /**
+     * v1.7.4 submit, own implementation of the detect-insert-send
+     * concept (Musenatix broadcast phases, concept only):
+     * 1. detect: prioritised, visible, bottom-most composer;
+     * 2. insert: execCommand insertText for contenteditable (fires
+     *    the beforeinput/input sequence React listens to, unlike
+     *    innerText= which left the send button disabled and the
+     *    marker stuck in the composer = stream-empty), native value
+     *    setter + InputEvent for textarea;
+     * 3. verify inserted text is really in the composer;
+     * 4. send: enabled send button near the composer, else Enter.
+     */
     private fun buildSubmitPromptJs(prompt: String): String {
         val escapedPrompt = JSONObject.quote(prompt)
         return """
@@ -557,30 +621,73 @@ class WebViewAgentAdapter(
               try {
                 var text = $escapedPrompt;
                 var hasPassword = !!document.querySelector('input[type="password"]');
-                var input = document.querySelector('textarea:not([disabled])') ||
-                            document.querySelector('div[contenteditable="true"]') ||
-                            document.querySelector('[role="textbox"]') ||
-                            document.querySelector('input[type="text"]:not([disabled])');
+                function visible(el) {
+                  if (!el) return false;
+                  var r = el.getBoundingClientRect();
+                  var s = window.getComputedStyle(el);
+                  return r.width > 40 && r.height > 10 &&
+                    s.display !== 'none' && s.visibility !== 'hidden';
+                }
+                function findComposer() {
+                  var sels = [
+                    'textarea[data-testid*="composer" i]',
+                    '[contenteditable="true"][data-testid*="composer" i]',
+                    'textarea[placeholder*="pesan" i]',
+                    'textarea[placeholder*="message" i]',
+                    'textarea[placeholder*="tanya" i]',
+                    'textarea[placeholder*="ask" i]',
+                    '[contenteditable="true"][role="textbox"]',
+                    '[contenteditable="true"][aria-label*="pesan" i]',
+                    '[contenteditable="true"][aria-label*="message" i]',
+                    'textarea:not([disabled])',
+                    '[contenteditable="true"]',
+                    '[role="textbox"]'
+                  ];
+                  for (var i = 0; i < sels.length; i++) {
+                    var found = document.querySelectorAll(sels[i]);
+                    var best = null, bestTop = -1;
+                    for (var j = 0; j < found.length; j++) {
+                      if (!visible(found[j])) continue;
+                      var top = found[j].getBoundingClientRect().top;
+                      if (top > bestTop) { bestTop = top; best = found[j]; }
+                    }
+                    if (best) return best;
+                  }
+                  return null;
+                }
+                var input = findComposer();
                 if (!input) {
                   return JSON.stringify({ ok: false, error: hasPassword ? 'session_expired' : 'composer_not_found' });
                 }
                 input.focus();
-                if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') {
+                input.scrollIntoView({ block: 'center' });
+                var isField = input.tagName === 'TEXTAREA' || input.tagName === 'INPUT';
+                if (isField) {
                   var proto = input.tagName === 'TEXTAREA'
                     ? window.HTMLTextAreaElement.prototype
                     : window.HTMLInputElement.prototype;
                   var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-                  if (setter && setter.set) {
-                    setter.set.call(input, text);
-                  } else {
-                    input.value = text;
-                  }
-                  input.dispatchEvent(new Event('input', { bubbles: true }));
+                  if (setter && setter.set) setter.set.call(input, text);
+                  else input.value = text;
+                  input.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
                   input.dispatchEvent(new Event('change', { bubbles: true }));
                 } else {
-                  input.innerText = text;
-                  input.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+                  var sel = window.getSelection();
+                  var range = document.createRange();
+                  range.selectNodeContents(input);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                  var inserted = false;
+                  try { inserted = document.execCommand('insertText', false, text); } catch (e) {}
+                  if (!inserted) {
+                    input.innerText = text;
+                    input.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, data: text, inputType: 'insertText' }));
+                    input.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+                  }
                 }
+                var nowText = isField ? (input.value || '') : (input.innerText || '');
+                var verified = nowText.indexOf(text.substring(0, 24)) >= 0;
+                var sendBtn = null;
                 var sendSelectors = [
                   'button[data-testid*="send" i]:not([disabled])',
                   'button[aria-label*="Send" i]:not([disabled])',
@@ -588,24 +695,66 @@ class WebViewAgentAdapter(
                   'form button[type="submit"]:not([disabled])',
                   'button[type="submit"]:not([disabled])'
                 ];
-                var sendBtn = null;
-                for (var i = 0; i < sendSelectors.length; i++) {
-                  sendBtn = document.querySelector(sendSelectors[i]);
+                for (var k = 0; k < sendSelectors.length; k++) {
+                  var cand = document.querySelectorAll(sendSelectors[k]);
+                  for (var m = 0; m < cand.length; m++) {
+                    if (visible(cand[m]) && cand[m].getAttribute('aria-disabled') !== 'true') {
+                      sendBtn = cand[m]; break;
+                    }
+                  }
                   if (sendBtn) break;
                 }
                 if (sendBtn) {
                   sendBtn.click();
                 } else {
-                  var enterDown = new KeyboardEvent('keydown', {
-                    key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
+                  ['keydown', 'keypress', 'keyup'].forEach(function(type) {
+                    input.dispatchEvent(new KeyboardEvent(type, {
+                      key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
+                    }));
                   });
-                  input.dispatchEvent(enterDown);
                 }
-                return JSON.stringify({ ok: true });
+                return JSON.stringify({
+                  ok: true, verified: verified, sendClicked: !!sendBtn,
+                  composerKind: isField ? 'field' : 'contenteditable'
+                });
               } catch (e) {
                 return JSON.stringify({ ok: false, error: 'js_inject_failed' });
               }
             })();
         """.trimIndent()
     }
+
+    /** v1.7.4: click send / press Enter again without re-inserting. */
+    private fun buildSendOnlyJs(): String = """
+        (function() {
+          try {
+            var sels = [
+              'button[data-testid*="send" i]:not([disabled])',
+              'button[aria-label*="Send" i]:not([disabled])',
+              'button[aria-label*="Kirim" i]:not([disabled])',
+              'form button[type="submit"]:not([disabled])',
+              'button[type="submit"]:not([disabled])'
+            ];
+            for (var i = 0; i < sels.length; i++) {
+              var b = document.querySelector(sels[i]);
+              if (b && b.getAttribute('aria-disabled') !== 'true') {
+                b.click();
+                return JSON.stringify({ ok: true, via: 'button' });
+              }
+            }
+            var input = document.querySelector(
+              'textarea:not([disabled]), [contenteditable="true"], [role="textbox"]');
+            if (input) {
+              input.focus();
+              ['keydown', 'keypress', 'keyup'].forEach(function(type) {
+                input.dispatchEvent(new KeyboardEvent(type, {
+                  key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
+                }));
+              });
+              return JSON.stringify({ ok: true, via: 'enter' });
+            }
+            return JSON.stringify({ ok: false });
+          } catch (e) { return JSON.stringify({ ok: false }); }
+        })();
+    """.trimIndent()
 }

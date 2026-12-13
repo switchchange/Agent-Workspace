@@ -148,7 +148,7 @@ class OfficeViewModel @Inject constructor(
     // fast API agents (head-of-line blocking), and only one Chromium
     // renderer works at a time. Shared across messages.
     private val apiSemaphore = Semaphore(2)
-    private val webViewSemaphore = Semaphore(1)
+    private val webViewSemaphore = Semaphore(2) // v1.7.4: 2 Muse WebView paralel (pool 3, per-agen mutex+profil terisolasi); fallback cookie-swap tetap serial via mutex-nya
     private var activeCollectedChannelId: String? = null
     private var messagesJob: Job? = null
     private var ticketsJob: Job? = null
