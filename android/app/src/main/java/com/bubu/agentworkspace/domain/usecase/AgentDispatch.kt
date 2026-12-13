@@ -50,8 +50,16 @@ class AgentDispatch(
             val (prompt, injectedIds) = promptBuilder.build(roomId, rolePrompt, userMessage, skillTemplates)
             try {
                 val result = adapter.sendMessage(prompt)
-                if (result.ok) {
-                    Result.Delivered(result.text ?: result.replyText, injectedIds)
+                val replyText = (result.text ?: result.replyText)?.trim()
+                if (result.ok && !replyText.isNullOrEmpty() &&
+                    !replyText.equals("null", ignoreCase = true) &&
+                    replyText != "(Empty response)"
+                ) {
+                    Result.Delivered(replyText, injectedIds)
+                } else if (result.ok) {
+                    // v1.7.3: an empty/"null" reply is a failure, never a
+                    // delivered success (banner/Monitor honesty).
+                    Result.Failed("empty_reply: agen membalas kosong", injectedIds)
                 } else {
                     Result.Failed(result.error ?: "adapter_error", injectedIds)
                 }

@@ -40,7 +40,7 @@ class AnthropicAdapter(
         return try {
             val payload = JSONObject()
                 .put("model", effectiveModel)
-                .put("max_tokens", 1024)
+                .put("max_tokens", 4096)
                 .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", text)))
             systemPrompt?.trim()?.takeIf { it.isNotEmpty() }?.let { payload.put("system", it) }
 

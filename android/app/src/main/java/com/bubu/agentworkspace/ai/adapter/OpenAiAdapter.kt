@@ -55,7 +55,7 @@ class OpenAiAdapter(
             val body = JSONObject()
                 .put("model", effectiveModel)
                 .put("messages", messages)
-                .put("max_tokens", 1024)
+                .put("max_tokens", 4096)
                 .toString()
             val request = Request.Builder()
                 .url("$cleanBaseUrl/chat/completions")
@@ -74,25 +74,31 @@ class OpenAiAdapter(
                 return AdapterResult(ok = false, responseMillis = elapsed, error = ProxyClientBuilder.describeHttpError(code, responseBody))
             }
             val json = JSONObject(responseBody)
-            val reply = json.optJSONArray("choices")
-                ?.optJSONObject(0)
-                ?.optJSONObject("message")
-                ?.optString("content", "")
-                ?.trim()
-                .orEmpty()
+            // v1.7.3: reasoning models (NVIDIA/OpenRouter free) can burn
+            // the whole token budget thinking, leaving JSON content null.
+            // org.json optString turns that into the literal text "null",
+            // which used to be posted and counted as success. Treat
+            // null/blank/"null" as empty, fall back to reasoning fields,
+            // and fail honestly with empty_reply when still empty so
+            // retry/fallback and the partial banner count it as failed.
+            val message = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+            fun cleanField(name: String): String =
+                message?.optString(name, "")?.trim()
+                    ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                    .orEmpty()
+            val reply = cleanField("content")
+                .ifEmpty { cleanField("reasoning_content") }
+                .ifEmpty { cleanField("reasoning") }
             val usage = json.optJSONObject("usage")
             val tokensIn = usage?.optLong("prompt_tokens", 0) ?: 0
             val tokensOut = usage?.optLong("completion_tokens", 0) ?: 0
             // The reply text is returned to the caller (chat / queue) — it is
             // never logged and never passed to the usage recorder.
-            val replyText = runCatching {
-                JSONObject(responseBody)
-                    .optJSONArray("choices")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("message")
-                    ?.optString("content")
-                    ?.takeIf { it.isNotBlank() }
-            }.getOrNull()
+            val replyText = reply.takeIf { it.isNotBlank() }
+            if (replyText == null) {
+                usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
+                return AdapterResult(ok = false, responseMillis = elapsed, error = "empty_reply: provider membalas kosong (token habis untuk reasoning?)")
+            }
             usageRecorder.record(
                 agentId,
                 AgentUsageDelta(
@@ -106,7 +112,7 @@ class OpenAiAdapter(
             )
             AdapterResult(
                 ok = true,
-                replyText = reply.ifEmpty { "(Empty response)" },
+                replyText = reply,
                 text = replyText,
                 tokensIn = tokensIn,
                 tokensOut = tokensOut,

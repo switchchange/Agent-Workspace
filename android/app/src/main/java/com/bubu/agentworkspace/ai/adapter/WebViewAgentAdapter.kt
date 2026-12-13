@@ -269,6 +269,15 @@ class WebViewAgentAdapter(
                             }
                             val reply = cleanReply(poll.optString("replyText", ""), marker)
                             val streaming = poll.optBoolean("streaming", false)
+                            // v1.7.3: mass @all WebView turns are serial;
+                            // if 45s pass with no reply text and no
+                            // streaming indicator, fail honestly instead
+                            // of burning the full 120s cap per agent.
+                            if (reply.isBlank() && !streaming &&
+                                System.currentTimeMillis() - streamStarted > 45_000L
+                            ) {
+                                return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream-empty) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$streaming]")
+                            }
                             lastStreaming = streaming
                             streamMaxReplyLen = maxOf(streamMaxReplyLen, reply.length)
                             if (reply.isNotBlank() && reply == lastText) {

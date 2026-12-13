@@ -3,7 +3,7 @@ package com.bubu.agentworkspace.domain.model
 /** RBAC roles. See spec: Admin, Member, Reviewer, Moderator. */
 enum class Role { ADMIN, MEMBER, REVIEWER, MODERATOR }
 
-enum class AgentStatus { OFFLINE, IDLE, WORKING, WAITING, ERROR, AWAY }
+enum class AgentStatus { OFFLINE, IDLE, WORKING, WAITING, ERROR, AWAY, RATE_LIMITED }
 
 enum class Provider {
     // Phase 1-2: Text LLM APIs

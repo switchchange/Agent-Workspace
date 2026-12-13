@@ -557,7 +557,7 @@ class OfficeViewModel @Inject constructor(
                     }
                 }
             }.toMutableList()
-            val fallbackJobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
+            val fallbackJobs = mutableListOf<kotlinx.coroutines.Deferred<Pair<Agent, AgentDispatch.Result>>>()
             while (pending.isNotEmpty()) {
                 val done = select {
                     pending.forEach { deferred -> deferred.onAwait { it to deferred } }
@@ -567,7 +567,8 @@ class OfficeViewModel @Inject constructor(
                 outcomes += agent to outcome
                 if (allowFallback && outcome is AgentDispatch.Result.Failed &&
                     (outcome.error.contains("429") || outcome.error.contains("503") ||
-                        outcome.error.contains("RESOURCE_EXHAUSTED"))
+                        outcome.error.contains("RESOURCE_EXHAUSTED") ||
+                        outcome.error.contains("empty_reply"))
                 ) {
                     scheduleQuotaRetry(channelId, prompt, agent, outcome.error)
                     // Fallback: ONLY the failed agent is diverted, to a
@@ -586,16 +587,17 @@ class OfficeViewModel @Inject constructor(
                         workingTracker.markWaiting(fallback.id)
                         refreshWaitingNames()
                         fallbackJobs += async {
-                            apiSemaphore.withPermit {
+                            val fbOutcome = apiSemaphore.withPermit {
                                 dispatchOneWithRetry(
                                     channelId,
-                                    prompt + "\n\n[Fallback kuota v1.7.2: agen ${agent.name} gagal 429/503, tolong ambil alih tugas ini.]",
+                                    prompt + "\n\n[Fallback kuota v1.7.3: agen ${agent.name} gagal 429/503/kosong, tolong ambil alih tugas ini.]",
                                     fallback,
                                 )
                             }
                             workingTracker.clearWaiting(fallback.id)
                             refreshWaitingNames()
-                            Unit
+                            // v1.7.3: fallback outcome counts in the banner.
+                            fallback to fbOutcome
                         }
                     } else {
                         val waitingFree = _state.value.agents.filter {
@@ -614,13 +616,13 @@ class OfficeViewModel @Inject constructor(
                     }
                 }
             }
-            fallbackJobs.awaitAll()
+            outcomes += fallbackJobs.awaitAll()
         }
         if (targets.size > 1) {
             val ok = outcomes.count { it.second is AgentDispatch.Result.Delivered }
             postSystemMessage(
                 channelId,
-                "Hasil @all parsial v1.7.2: $ok/${outcomes.size} agen berhasil, " +
+                "Hasil @all parsial v1.7.3: $ok/${outcomes.size} agen berhasil, " +
                     "${outcomes.size - ok} gagal/dilewati (detail per agen di atas).",
             )
         }
@@ -755,7 +757,13 @@ class OfficeViewModel @Inject constructor(
             is AgentDispatch.Result.Failed -> {
                 auditLogger.log("mention.dispatch", _state.value.currentUserId, agent.id, "agent", "failed:${outcome.error}")
                 agentDao.updateLastSeen(agent.id, now)
-                agentDao.updateStatus(agent.id, AgentStatus.ERROR.name)
+                // v1.7.3: quota exhaustion is RATE_LIMITED, not generic
+                // ERROR and never misleading IDLE, until a later success
+                // or ping proves the quota window has reset.
+                val failedStatus = if (outcome.error.contains("429") ||
+                    outcome.error.contains("RESOURCE_EXHAUSTED")
+                ) AgentStatus.RATE_LIMITED else AgentStatus.ERROR
+                agentDao.updateStatus(agent.id, failedStatus.name)
                 messageDao.insert(
                     MessageEntity(
                         id = UUID.randomUUID().toString(),
