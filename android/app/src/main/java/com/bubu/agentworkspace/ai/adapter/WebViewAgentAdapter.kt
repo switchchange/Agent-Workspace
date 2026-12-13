@@ -50,11 +50,13 @@ class WebViewAgentAdapter(
 ) : AgentAdapter {
 
     companion object {
-        const val DEFAULT_TIMEOUT_MILLIS = 240_000L
+        const val DEFAULT_TIMEOUT_MILLIS = 300_000L
         private const val PAGE_LOAD_TIMEOUT_MILLIS = 25_000L
         private const val POLL_INTERVAL_MILLIS = 800L
         private const val ACK_TIMEOUT_MILLIS = 20_000L
-        private const val STREAM_HARD_CAP_MILLIS = 120_000L
+        private const val STREAM_HARD_CAP_MILLIS = 210_000L // v1.7.5 Carbon hard cap
+        private const val FIRST_TOKEN_MILLIS = 45_000L
+        private const val STALL_MILLIS = 30_000L
         private const val STABLE_MILLIS = 2_500L
         // v1.7.2 telemetry + adaptive timeout per agent, from the last
         // successful turn latency / ack latency of THAT agent.
@@ -67,7 +69,9 @@ class WebViewAgentAdapter(
             ?: ACK_TIMEOUT_MILLIS
 
     private fun adaptiveStreamCapMillis(): Long =
-        lastSuccessMillis[agentId]?.let { (it * 3 / 2).coerceIn(90_000L, 180_000L) }
+        // v1.7.5: hard cap 210s; stall/first-token timers cut dead
+        // streams early, active long replies (Riset/QA) may finish.
+        lastSuccessMillis[agentId]?.let { (it * 3 / 2).coerceIn(150_000L, STREAM_HARD_CAP_MILLIS) }
             ?: STREAM_HARD_CAP_MILLIS
 
     val isPaused: Boolean
@@ -202,6 +206,18 @@ class WebViewAgentAdapter(
 
                     // 4. Submit once, then ack/stream phases. One retry
                     //    total, only if the AW bubble never reached DOM.
+                    // v1.7.5 baseline for lastText/body fallback.
+                    val baselineLastText = state.optString("lastText", "")
+                    val baselineBodyLen = state.optInt("bodyTextLen", 0)
+                    // Pre-flight auth (read-only): login CTA / captcha
+                    // with no composer = needs_login, fail fast, no wipe.
+                    if ((state.optBoolean("hasLoginCta", false) ||
+                            state.optBoolean("hasCaptcha", false)) &&
+                        !state.optBoolean("hasComposer", false)
+                    ) {
+                        sessionManager.markNeedsLogin(agentId)
+                        return@withHeadlessWebView fail(startedMillis, "needs_login: dinding login/verifikasi terdeteksi — tekan Buka Sesi Agen")
+                    }
                     var submitted = false
                     var attempt = 0
                     while (true) {
@@ -273,6 +289,9 @@ class WebViewAgentAdapter(
                         val streamCap = adaptiveStreamCapMillis()
                         var streamDeadline = streamStarted + streamCap
                         var streamEmptyRetried = false
+                        var reloadedOnce = false
+                        var lastProgressAt = System.currentTimeMillis()
+                        var lastProgressLen = 0
                         var streamPolls = 0
                         var streamMaxReplyLen = 0
                         var lastStreaming = false
@@ -286,27 +305,53 @@ class WebViewAgentAdapter(
                                 sessionManager.markNeedsLogin(agentId)
                                 return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
                             }
-                            val reply = cleanReply(poll.optString("replyText", ""), marker)
+                            var reply = cleanReply(poll.optString("replyText", ""), marker)
+                            // v1.7.5 fallback: lastText changed from the
+                            // pre-send baseline and is not our prompt.
+                            if (reply.isBlank()) {
+                                val lt = poll.optString("lastText", "").trim()
+                                if (lt.length > 20 && lt != baselineLastText.trim() &&
+                                    !lt.contains(marker)
+                                ) reply = cleanReply(lt, marker)
+                            }
                             val streaming = poll.optBoolean("streaming", false)
-                            // v1.7.4: stream-empty (13 Des: DevOps+Muse,
-                            // 45s, maxReplyLen=0, not quota/login). The
-                            // capture window is longer (70s) and then
-                            // re-polled ONCE for +65s WITHOUT resending
-                            // the prompt (it is already in the DOM, a
-                            // resend would duplicate it). Only after
-                            // that second empty window do we fail
-                            // honestly, with retry telemetry.
-                            if (reply.isBlank() && !streaming &&
-                                System.currentTimeMillis() - streamStarted > 70_000L
+                            val bodyDelta = poll.optInt("bodyTextLen", 0) - baselineBodyLen
+                            val progressLen = maxOf(reply.length, bodyDelta)
+                            if (progressLen > lastProgressLen) {
+                                lastProgressLen = progressLen
+                                lastProgressAt = System.currentTimeMillis()
+                            }
+                            val streamElapsed = System.currentTimeMillis() - streamStarted
+                            // First-token 45s (Carbon): nothing rendered
+                            // at all -> reload ONCE to catch a reply saved
+                            // server-side, then fail honestly by 100s
+                            // instead of burning 135s.
+                            if (reply.isBlank() && bodyDelta < 30 &&
+                                streamElapsed > FIRST_TOKEN_MILLIS
                             ) {
-                                if (!streamEmptyRetried) {
+                                if (!reloadedOnce) {
+                                    reloadedOnce = true
                                     streamEmptyRetried = true
-                                    streamDeadline = maxOf(
-                                        streamDeadline,
-                                        streamStarted + 135_000L,
-                                    )
-                                } else if (System.currentTimeMillis() - streamStarted > 135_000L) {
-                                    return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream-empty) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$streaming retryTanpaPromptDobbel=1]")
+                                    loadAndWait(webView, targetUrl)
+                                    continue
+                                } else if (streamElapsed > 100_000L) {
+                                    return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream-empty) [telemetri streamMs=$streamElapsed polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$streaming bodyDelta=$bodyDelta anchorCount=${poll.optInt("anchorCount", 0)} lastTextLen=${poll.optInt("lastTextLen", 0)} reloadSekali=1]")
+                                }
+                            }
+                            // Stall 30s while streaming: SSE zombie.
+                            // Reload once; partial reply >=200 chars is
+                            // accepted below via stability, else fail.
+                            if (streaming &&
+                                System.currentTimeMillis() - lastProgressAt > STALL_MILLIS &&
+                                streamElapsed > FIRST_TOKEN_MILLIS
+                            ) {
+                                if (!reloadedOnce) {
+                                    reloadedOnce = true
+                                    loadAndWait(webView, targetUrl)
+                                    lastProgressAt = System.currentTimeMillis()
+                                    continue
+                                } else if (reply.length < 200) {
+                                    return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream-stalled) [telemetri streamMs=$streamElapsed polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$streaming bodyDelta=$bodyDelta anchorCount=${poll.optInt("anchorCount", 0)} reloadSekali=1]")
                                 }
                             }
                             lastStreaming = streaming
@@ -491,6 +536,14 @@ class WebViewAgentAdapter(
             var isAuthWall = !composer && (hasPassword || isAuthPath ||
               /login|sign in|masuk/i.test((location.pathname || '') + ' ' + (document.title || '')));
             var hasBlockingModal = !!document.querySelector('[role="dialog"], .modal, [data-state="open"]');
+            function isVisible(el) {
+              if (!el) return false;
+              var r = el.getBoundingClientRect();
+              var st = window.getComputedStyle(el);
+              return r.width > 0 && r.height > 0 &&
+                st.display !== 'none' && st.visibility !== 'hidden' &&
+                parseFloat(st.opacity || '1') > 0;
+            }
             var selectors = [
               '[data-message-author-role="assistant"]',
               '[data-role="assistant"]',
@@ -531,6 +584,7 @@ class WebViewAgentAdapter(
             // was never sent (v1.7.3 stream-empty root cause class):
             // report anchorInComposer separately, never as ack.
             var anchor = null;
+            var anchorCount = 0;
             var anchorInComposer = false;
             function inComposer(el) {
               var n = el;
@@ -549,7 +603,12 @@ class WebViewAgentAdapter(
               while ((tn = walker.nextNode())) {
                 if (tn.nodeValue && tn.nodeValue.indexOf(marker) >= 0) {
                   if (inComposer(tn.parentElement)) { anchorInComposer = true; }
-                  else if (!anchor) { anchor = tn.parentElement; }
+                  else {
+                    // v1.7.5: LAST visible occurrence = newest user
+                    // bubble; first hit may be title/sidebar/history.
+                    anchorCount++;
+                    if (isVisible(tn.parentElement) || !anchor) anchor = tn.parentElement;
+                  }
                 }
               }
               // contenteditable value may not surface as a text node
@@ -565,7 +624,19 @@ class WebViewAgentAdapter(
             if (anchor) {
               for (var j = 0; j < nodes.length; j++) {
                 var node = nodes[j];
-                if (node === anchor || node.contains(anchor) || anchor.contains(node)) continue;
+                if (node === anchor || anchor.contains(node)) continue;
+                if (node.contains(anchor)) {
+                  // v1.7.5: container wrapping the whole conversation
+                  // was skipped total before; take text AFTER marker.
+                  var ct = (node.innerText || node.textContent || '');
+                  var mi = ct.lastIndexOf(marker);
+                  if (mi >= 0) {
+                    var after = ct.substring(mi + marker.length)
+                      .replace(/^[^A-Za-z0-9]+/, '').trim();
+                    if (after.length > 20 && after.length < 20000) replyText = after;
+                  }
+                  continue;
+                }
                 var pos = anchor.compareDocumentPosition(node);
                 if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
                   var t = (node.innerText || node.textContent || '').trim();
@@ -577,7 +648,32 @@ class WebViewAgentAdapter(
                 }
               }
             }
-            var stopBtn = document.querySelector(
+            if (anchor && !replyText) {
+              // v1.7.5 sibling fallback (Carbon anchor turn-container):
+              // climb from user bubble, take following siblings text.
+              var climb = anchor;
+              for (var lv = 0; lv < 6 && climb && !replyText; lv++) {
+                var sib = climb.nextElementSibling;
+                var sibText = '';
+                while (sib) {
+                  if (!inComposer(sib) && isVisible(sib)) {
+                    sibText += '\n' + (sib.innerText || sib.textContent || '');
+                  }
+                  sib = sib.nextElementSibling;
+                }
+                sibText = sibText.trim();
+                if (sibText.length > 20 && sibText.indexOf(marker) < 0 &&
+                    sibText.length < 20000) replyText = sibText;
+                climb = climb.parentElement;
+              }
+            }
+            var stopBtn = null;
+            var stopCands = document.querySelectorAll(
+              'button[aria-label*="Stop" i], button[aria-label*="Berhenti" i], button[data-testid*="stop" i]');
+            for (var si = 0; si < stopCands.length; si++) {
+              if (isVisible(stopCands[si])) { stopBtn = stopCands[si]; break; }
+            }
+            var unusedStop = document.querySelector(
               'button[aria-label*="Stop" i], button[aria-label*="Berhenti" i], button[data-testid*="stop" i], [data-testid*="stop" i], [class*="streaming" i], [class*="thinking" i], [aria-label*="generating" i]'
             );
             return JSON.stringify({
@@ -589,7 +685,13 @@ class WebViewAgentAdapter(
               loginWall: !!isAuthWall,
               messageCount: nodes.length,
               lastText: lastText,
-              anchorFound: !!anchor, anchorInComposer: anchorInComposer, visibility: document.visibilityState || '', innerWidth: window.innerWidth || 0,
+              anchorFound: !!anchor, anchorInComposer: anchorInComposer, anchorCount: anchorCount,
+              bodyTextLen: document.body ? (document.body.innerText || '').length : 0,
+              lastTextLen: lastText.length,
+              composerLen: composer ? ((composer.value || composer.innerText || '').length) : 0,
+              hasLoginCta: !!document.querySelector('a[href*="/login" i], button[data-testid*="login" i]'),
+              hasCaptcha: !!document.querySelector('iframe[src*="captcha" i], [class*="captcha" i], [class*="turnstile" i]'),
+              visibility: document.visibilityState || '', innerWidth: window.innerWidth || 0,
               replyText: replyText,
               streaming: !!stopBtn
             });

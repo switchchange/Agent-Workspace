@@ -496,7 +496,7 @@ class OfficeViewModel @Inject constructor(
                 postSystemMessage(
                     channelId,
                     buildString {
-                        append("Dispatch v1.7.4: ${agentTargets.size}/${mentionedAgents.size} agen mention didispatch. ")
+                        append("Dispatch v1.7.5: ${agentTargets.size}/${mentionedAgents.size} agen mention didispatch. ")
                         if (skippedOverCap.isNotEmpty()) {
                             append("Dilewati (batas 20): " +
                                 skippedOverCap.joinToString(", ") { "@" + it.name } + ". ")
@@ -666,7 +666,7 @@ class OfficeViewModel @Inject constructor(
             postSystemMessage(
                 channelId,
                 buildString {
-                    append("Hasil dispatch v1.7.4: $clean/$bannerDenominator agen mention berhasil bersih")
+                    append("Hasil dispatch v1.7.5: $clean/$bannerDenominator agen mention berhasil bersih")
                     if (warned > 0) append(", $warned berhasil dengan catatan")
                     append(", $failed gagal")
                     if (skippedNames.isNotEmpty()) {
@@ -728,7 +728,7 @@ class OfficeViewModel @Inject constructor(
                 }
                 postSystemMessage(
                     channelId,
-                    "Delegasi dieksekusi v1.7.4 (hop ${hop + 1}): @${candidate.name} " +
+                    "Delegasi dieksekusi v1.7.5 (hop ${hop + 1}): @${candidate.name} " +
                         "dari " + group.map { "@" + it.from.name }.distinct().joinToString(", ") +
                         " — ${unique.size} instruksi digabung jadi 1 eksekusi.",
                 )
@@ -752,7 +752,7 @@ class OfficeViewModel @Inject constructor(
             if (dropped.isNotEmpty()) {
                 postSystemMessage(
                     channelId,
-                    "Delegasi tidak dieksekusi v1.7.4: " +
+                    "Delegasi tidak dieksekusi v1.7.5: " +
                         dropped.distinct().joinToString(", ") + ".",
                 )
             }
