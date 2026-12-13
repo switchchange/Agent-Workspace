@@ -65,6 +65,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import androidx.datastore.preferences.core.edit
@@ -471,12 +472,15 @@ class OfficeViewModel @Inject constructor(
             val agentTargets = recipientAgentIds
                 .mapNotNull { id -> _state.value.agents.firstOrNull { it.id == id } }
                 .filter { agent ->
-                    !isAllMention || agent.hasApiKey ||
+                    // v1.7.2: free CUSTOM agents are reserved as quota
+                    // fallback; @all does not spend them up front.
+                    !(isAllMention && isFreeFallbackAgent(agent)) &&
+                    (!isAllMention || agent.hasApiKey ||
                         (agent.provider.isWebBased &&
                             (agent.webSessionStatus == WebSessionStatus.LOGGED_IN ||
                                 // NEEDS_LOGIN joins @all only to fail
                                 // instantly with a visible warning.
-                                agent.webSessionStatus == WebSessionStatus.NEEDS_LOGIN))
+                                agent.webSessionStatus == WebSessionStatus.NEEDS_LOGIN)))
                 }
                 .take(10) // same cap as Broadcast (docs/03 §1)
             for (agent in agentTargets) {
@@ -509,6 +513,25 @@ class OfficeViewModel @Inject constructor(
     }
 
 
+    /** v1.7.2: free CUSTOM agents reserved for quota fallback. */
+    private fun isFreeFallbackAgent(agent: Agent): Boolean =
+        agent.provider == Provider.CUSTOM &&
+            listOf("groq", "nvidia", "openrouter").any { agent.name.contains(it, ignoreCase = true) }
+
+    private suspend fun postSystemMessage(channelId: String, body: String) {
+        messageDao.insert(
+            MessageEntity(
+                id = UUID.randomUUID().toString(),
+                roomId = channelId,
+                senderId = "system",
+                senderName = "System",
+                senderType = "system",
+                body = body,
+                createdAtMillis = System.currentTimeMillis(),
+            ),
+        )
+    }
+
     private suspend fun dispatchAgentsParallel(
         channelId: String,
         prompt: String,
@@ -519,43 +542,87 @@ class OfficeViewModel @Inject constructor(
         delegationBudget: java.util.concurrent.atomic.AtomicInteger =
             java.util.concurrent.atomic.AtomicInteger(4),
     ) {
-        val outcomes = coroutineScope {
-            targets.map { agent ->
+        // v1.7.2 partial @all: consume outcomes as each agent finishes
+        // (concurrency still bounded: API semaphore 2 + WebView 1 = max
+        // 3 parallel, the rest queue). A slow/failed agent never holds
+        // back results that are already in, and quota fallback fires
+        // per failed agent immediately instead of after awaitAll().
+        val outcomes = mutableListOf<Pair<Agent, AgentDispatch.Result>>()
+        coroutineScope {
+            val pending = targets.map { agent ->
                 async {
                     val semaphore = if (agent.provider.isWebBased) webViewSemaphore else apiSemaphore
                     semaphore.withPermit {
                         agent to dispatchOneWithRetry(channelId, prompt, agent)
                     }
                 }
-            }.awaitAll()
-        }
-        // Quota/503 fallback: one ready agent not already involved.
-        if (allowFallback) {
-            val failedQuota = outcomes.any { (_, outcome) ->
-                outcome is AgentDispatch.Result.Failed &&
+            }.toMutableList()
+            val fallbackJobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
+            while (pending.isNotEmpty()) {
+                val done = select {
+                    pending.forEach { deferred -> deferred.onAwait { it to deferred } }
+                }
+                pending.remove(done.second)
+                val (agent, outcome) = done.first
+                outcomes += agent to outcome
+                if (allowFallback && outcome is AgentDispatch.Result.Failed &&
                     (outcome.error.contains("429") || outcome.error.contains("503") ||
-                        outcome.error.contains("RESOURCE_EXHAUSTED") || outcome.error.contains("timeout"))
-            }
-            if (failedQuota) {
-                val fallback = _state.value.agents.firstOrNull { candidate ->
-                    candidate.id !in visited &&
-                        (candidate.hasApiKey ||
-                            (candidate.provider.isWebBased &&
-                                candidate.webSessionStatus == WebSessionStatus.LOGGED_IN))
+                        outcome.error.contains("RESOURCE_EXHAUSTED"))
+                ) {
+                    scheduleQuotaRetry(channelId, prompt, agent, outcome.error)
+                    // Fallback: ONLY the failed agent is diverted, to a
+                    // ready free CUSTOM agent first; honest status when
+                    // none is ready (e.g. key not filled yet).
+                    val fallback = _state.value.agents.firstOrNull { candidate ->
+                        candidate.id !in visited && isFreeFallbackAgent(candidate) && candidate.hasApiKey
+                    } ?: _state.value.agents.firstOrNull { candidate ->
+                        candidate.id !in visited &&
+                            (candidate.hasApiKey ||
+                                (candidate.provider.isWebBased &&
+                                    candidate.webSessionStatus == WebSessionStatus.LOGGED_IN))
+                    }
+                    if (fallback != null) {
+                        visited += fallback.id
+                        workingTracker.markWaiting(fallback.id)
+                        refreshWaitingNames()
+                        fallbackJobs += async {
+                            apiSemaphore.withPermit {
+                                dispatchOneWithRetry(
+                                    channelId,
+                                    prompt + "\n\n[Fallback kuota v1.7.2: agen ${agent.name} gagal 429/503, tolong ambil alih tugas ini.]",
+                                    fallback,
+                                )
+                            }
+                            workingTracker.clearWaiting(fallback.id)
+                            refreshWaitingNames()
+                            Unit
+                        }
+                    } else {
+                        val waitingFree = _state.value.agents.filter {
+                            isFreeFallbackAgent(it) && !it.hasApiKey
+                        }
+                        postSystemMessage(
+                            channelId,
+                            if (waitingFree.isNotEmpty()) {
+                                "Fallback kuota untuk ${agent.name} belum siap: agen gratis " +
+                                    waitingFree.joinToString(", ") { it.name } +
+                                    " belum ada API key — hasil agen lain tetap tampil (parsial)."
+                            } else {
+                                "Fallback kuota untuk ${agent.name} tidak tersedia — hasil agen lain tetap tampil (parsial)."
+                            },
+                        )
+                    }
                 }
-                if (fallback != null) {
-                    visited += fallback.id
-                    workingTracker.markWaiting(fallback.id)
-                    refreshWaitingNames()
-                    dispatchOneWithRetry(
-                        channelId,
-                        prompt + "\n\n[Fallback kuota: agen sebelumnya gagal 429/503/timeout, tolong ambil alih tugas ini.]",
-                        fallback,
-                    )
-                    workingTracker.clearWaiting(fallback.id)
-                    refreshWaitingNames()
-                }
             }
+            fallbackJobs.awaitAll()
+        }
+        if (targets.size > 1) {
+            val ok = outcomes.count { it.second is AgentDispatch.Result.Delivered }
+            postSystemMessage(
+                channelId,
+                "Hasil @all parsial v1.7.2: $ok/${outcomes.size} agen berhasil, " +
+                    "${outcomes.size - ok} gagal/dilewati (detail per agen di atas).",
+            )
         }
         // v1.7.1 explicit delegation ONLY: [[DELEGASI: @NamaAgen | instruksi]]
         // A passive @mention in discussion never triggers work. Turn
@@ -597,6 +664,31 @@ class OfficeViewModel @Inject constructor(
                 workingTracker.clearWaiting(candidate.id)
                 refreshWaitingNames()
             }
+        }
+    }
+
+    /**
+     * v1.7.2 P1: automatic in-app reschedule of a 429 agent after its
+     * Retry-After window. Honest scope: the timer lives in this
+     * ViewModel; if the app process dies first, the retry does not run.
+     */
+    private fun scheduleQuotaRetry(channelId: String, prompt: String, agent: Agent, error: String) {
+        val seconds = Regex("Retry-After\\s+(\\d+)\\s*dtk").find(error)
+            ?.groupValues?.get(1)?.toLongOrNull() ?: return
+        if (seconds <= 0L) return
+        viewModelScope.launch {
+            postSystemMessage(
+                channelId,
+                "Jadwal ulang otomatis: ${agent.name} akan dicoba lagi setelah Retry-After " +
+                    "$seconds dtk (selama aplikasi tetap hidup).",
+            )
+            delay(seconds * 1000L)
+            workingTracker.markWaiting(agent.id)
+            refreshWaitingNames()
+            val semaphore = if (agent.provider.isWebBased) webViewSemaphore else apiSemaphore
+            semaphore.withPermit { dispatchOneWithRetry(channelId, prompt, agent) }
+            workingTracker.clearWaiting(agent.id)
+            refreshWaitingNames()
         }
     }
 

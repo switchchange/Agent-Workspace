@@ -56,7 +56,19 @@ class WebViewAgentAdapter(
         private const val ACK_TIMEOUT_MILLIS = 20_000L
         private const val STREAM_HARD_CAP_MILLIS = 120_000L
         private const val STABLE_MILLIS = 2_500L
+        // v1.7.2 telemetry + adaptive timeout per agent, from the last
+        // successful turn latency / ack latency of THAT agent.
+        private val lastSuccessMillis = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private val lastAckMillis = java.util.concurrent.ConcurrentHashMap<String, Long>()
     }
+
+    private fun adaptiveAckMillis(): Long =
+        lastAckMillis[agentId]?.let { (it * 2).coerceIn(ACK_TIMEOUT_MILLIS, 45_000L) }
+            ?: ACK_TIMEOUT_MILLIS
+
+    private fun adaptiveStreamCapMillis(): Long =
+        lastSuccessMillis[agentId]?.let { (it * 3 / 2).coerceIn(90_000L, 180_000L) }
+            ?: STREAM_HARD_CAP_MILLIS
 
     val isPaused: Boolean
         get() = sessionManager.isPaused(agentId)
@@ -204,22 +216,28 @@ class WebViewAgentAdapter(
                             submitted = true
                         }
                         // Phase 1: ack (user bubble + streaming/new reply).
-                        val ackDeadline = System.currentTimeMillis() + ACK_TIMEOUT_MILLIS
+                        val ackStarted = System.currentTimeMillis()
+                        val ackDeadline = ackStarted + adaptiveAckMillis()
+                        var ackPolls = 0
+                        var ackMaxReplyLen = 0
                         var acked = false
                         var anchorSeen = false
                         while (System.currentTimeMillis() < ackDeadline) {
                             delay(POLL_INTERVAL_MILLIS)
+                            ackPolls++
                             val poll = evalJson(webView, buildInspectJs(marker))
                             if (poll.optBoolean("isAuthWall", false)) {
                                 sessionManager.markNeedsLogin(agentId)
                                 return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
                             }
                             anchorSeen = poll.optBoolean("anchorFound", false)
+                            ackMaxReplyLen = maxOf(ackMaxReplyLen, poll.optString("replyText", "").length)
                             if (anchorSeen &&
                                 (poll.optBoolean("streaming", false) ||
                                     poll.optString("replyText", "").isNotBlank())
                             ) {
                                 acked = true
+                                lastAckMillis[agentId] = System.currentTimeMillis() - ackStarted
                                 break
                             }
                         }
@@ -229,15 +247,21 @@ class WebViewAgentAdapter(
                             continue
                         }
                         if (!acked && !anchorSeen) {
-                            return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (ack)")
+                            return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (ack) [telemetri ackMs=${System.currentTimeMillis() - ackStarted} polls=$ackPolls maxReplyLen=$ackMaxReplyLen anchor=$anchorSeen]")
                         }
                         // Phase 2: streaming, 800ms poll, 120s hard cap,
                         // done = stable 2.5s + generating indicator gone.
-                        val streamDeadline = System.currentTimeMillis() + STREAM_HARD_CAP_MILLIS
+                        val streamStarted = System.currentTimeMillis()
+                        val streamCap = adaptiveStreamCapMillis()
+                        val streamDeadline = streamStarted + streamCap
+                        var streamPolls = 0
+                        var streamMaxReplyLen = 0
+                        var lastStreaming = false
                         var lastText = ""
                         var stableSince = 0L
                         while (System.currentTimeMillis() < streamDeadline) {
                             delay(POLL_INTERVAL_MILLIS)
+                            streamPolls++
                             val poll = evalJson(webView, buildInspectJs(marker))
                             if (poll.optBoolean("isAuthWall", false)) {
                                 sessionManager.markNeedsLogin(agentId)
@@ -245,6 +269,8 @@ class WebViewAgentAdapter(
                             }
                             val reply = cleanReply(poll.optString("replyText", ""), marker)
                             val streaming = poll.optBoolean("streaming", false)
+                            lastStreaming = streaming
+                            streamMaxReplyLen = maxOf(streamMaxReplyLen, reply.length)
                             if (reply.isNotBlank() && reply == lastText) {
                                 if (stableSince == 0L) stableSince = System.currentTimeMillis()
                                 val stableFor = System.currentTimeMillis() - stableSince
@@ -254,6 +280,7 @@ class WebViewAgentAdapter(
                                 // some sessions: false stream timeouts).
                                 if ((!streaming && stableFor >= STABLE_MILLIS) || stableFor >= 10_000L) {
                                     val elapsed = System.currentTimeMillis() - startedMillis
+                                    lastSuccessMillis[agentId] = elapsed
                                     return@withHeadlessWebView AdapterResult(
                                         ok = true,
                                         replyText = reply,
@@ -270,7 +297,7 @@ class WebViewAgentAdapter(
                         }
                         // Stream cap hit. Prompt is already in DOM, so a
                         // resend would duplicate it: fail closed instead.
-                        return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream)")
+                        return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming]")
                     }
                     @Suppress("UNREACHABLE_CODE")
                     fail(startedMillis, "timeout")
