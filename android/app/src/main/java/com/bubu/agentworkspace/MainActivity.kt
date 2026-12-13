@@ -665,6 +665,8 @@ private fun SessionTab(
     val globalEnabled by deps.keepAliveUseCase.globalEnabled().collectAsState(initial = false)
     val globalInterval by deps.keepAliveUseCase.globalIntervalMinutes().collectAsState(initial = 0)
     val scope = rememberCoroutineScope()
+    val webSessions by deps.webViewSessionManager.sessions.collectAsState()
+    var webSessionAgentId by remember { mutableStateOf<String?>(null) }
 
     SessionScreen(
         isIndonesian = isIndonesian,
@@ -672,8 +674,12 @@ private fun SessionTab(
             entity.toDomainAgent(
                 keepAliveEnabled = settingsMap[entity.id]?.keepAliveEnabled == true,
                 hasKey = deps.apiKeyStore.hasApiKey(entity.id),
+                webStatus = webSessions[entity.id]?.effectiveStatus
+                    ?: WebSessionStatus.LOGIN_REQUIRED,
+                webPaused = webSessions[entity.id]?.isPaused == true,
             )
         },
+        onOpenWebSession = { agentId -> webSessionAgentId = agentId },
         globalEnabled = globalEnabled,
         globalIntervalMinutes = globalInterval,
         onGlobalChange = { enabled, minutes ->
@@ -713,6 +719,34 @@ private fun SessionTab(
         onSwitchToBiometric = { onLockOverlayChange(LockOverlay.VerifyToBiometric) },
         onSwitchToPin = { onLockOverlayChange(LockOverlay.VerifyToPin) },
     )
+
+    // v1.7.1 interactive per-agent session dialog (login / close banner
+    // manually, without wiping any session).
+    webSessionAgentId?.let { agentId ->
+        val entity = agents.firstOrNull { it.id == agentId }
+        WebLoginDialog(
+            agentId = agentId,
+            agentName = entity?.name ?: "Agent",
+            initialUrl = entity?.webhookUrl ?: Provider.MUSE_WEB.defaultEndpoint(),
+            sessionManager = deps.webViewSessionManager,
+            isIndonesian = isIndonesian,
+            onLoginSaved = { loadedUrl ->
+                scope.launch {
+                    deps.webViewSessionManager.completeInteractiveLogin(
+                        agentId,
+                        entity?.webhookUrl ?: Provider.MUSE_WEB.defaultEndpoint(),
+                        loadedUrl,
+                    )
+                    deps.agentDao.updateStatus(agentId, AgentStatus.IDLE.name)
+                    deps.agentDao.updateLastSeen(agentId, System.currentTimeMillis())
+                    deps.agentDao.byId(agentId)?.let { deps.adapterFactory.registerForEntity(it) }
+                    deps.auditLogger.log("agent.web_login", "owner", agentId, "agent", "Sesi WebView disimpan dari Session")
+                    webSessionAgentId = null
+                }
+            },
+            onDismiss = { webSessionAgentId = null },
+        )
+    }
 }
 
 @Composable

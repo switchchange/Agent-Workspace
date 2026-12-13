@@ -121,6 +121,43 @@ class EnterpriseViewModel @Inject constructor(
         }
     }
 
+    /** v1.7.1 P2: dummy backup round-trip in cacheDir; DB untouched. */
+    fun selfTestBackup() {
+        busy()
+        viewModelScope.launch {
+            runCatching { backupManager.selfTestRoundTrip() }
+                .onSuccess { (bytes, ms) ->
+                    auditLogger.log("backup.selftest", "owner", "", "backup", "bytes=$bytes ms=$ms")
+                    notice(AppLanguage.t(
+                        "Verifikasi integritas backup LULUS: round-trip dummy $bytes byte dalam $ms ms (database asli tidak disentuh).",
+                        "Backup integrity self-test PASSED: dummy round-trip $bytes bytes in $ms ms (live database untouched).",
+                    ))
+                }
+                .onFailure { error(AppLanguage.t("Verifikasi backup GAGAL.", "Backup self-test FAILED.")) }
+        }
+    }
+
+    /** v1.7.1 P2: one-shot scheduled notification in ~10 seconds. */
+    fun testNotification10s() {
+        viewModelScope.launch {
+            val item = ScheduledNotificationEntity(
+                id = UUID.randomUUID().toString(),
+                title = AppLanguage.t("Tes notifikasi Agent Workspace", "Agent Workspace notification test"),
+                body = AppLanguage.t("Notifikasi terjadwal 10 detik bekerja.", "10-second scheduled notification works."),
+                triggerAtMillis = System.currentTimeMillis() + 10_000L,
+                repeatDaily = false, enabled = true,
+                createdAtMillis = System.currentTimeMillis(),
+            )
+            notificationDao.insert(item)
+            NotificationScheduler.schedule(context, item)
+            auditLogger.log("notification.selftest", "owner", item.id, "notification", "delay=10s")
+            notice(AppLanguage.t(
+                "Tes notifikasi dijadwalkan — muncul dalam ~10 detik (izin notifikasi harus nyala).",
+                "Test notification scheduled — appears in ~10 seconds (notification permission must be on).",
+            ))
+        }
+    }
+
     fun importBackup(data: ByteArray, passphrase: String) {
         busy()
         viewModelScope.launch {

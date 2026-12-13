@@ -147,6 +147,7 @@ fun AgentDetailScreen(
                                         WebSessionStatus.SESSION_EXPIRED -> if (isIndonesian) "🔴 Session Expired (Perlu Login Ulang)" else "🔴 Session Expired (Re-login Required)"
                                         WebSessionStatus.PAUSED -> if (isIndonesian) "⏸ Dijeda (Paused)" else "⏸ Paused"
                                         WebSessionStatus.LOGIN_REQUIRED -> if (isIndonesian) "⚪ Belum Login" else "⚪ Login Required"
+                                        WebSessionStatus.NEEDS_LOGIN -> if (isIndonesian) "🔴 Perlu Login — tekan Buka Sesi Agen" else "🔴 Needs Login — tap Open Agent Session"
                                     }
                                     Text(webStatusText, style = MaterialTheme.typography.bodyMedium)
                                     Text(
@@ -159,7 +160,7 @@ fun AgentDetailScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         if (onOpenWebLogin != null) {
                                             Button(onClick = onOpenWebLogin) {
-                                                Text(if (isIndonesian) "Login / Authenticate" else "Login / Authenticate")
+                                                Text(if (agent.webSessionStatus == WebSessionStatus.NEEDS_LOGIN) { if (isIndonesian) "Buka Sesi Agen" else "Open Agent Session" } else if (isIndonesian) "Login / Authenticate" else "Login / Authenticate")
                                             }
                                         }
                                         if (onToggleWebPause != null) {

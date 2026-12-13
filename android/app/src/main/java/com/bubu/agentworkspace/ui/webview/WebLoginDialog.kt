@@ -55,15 +55,14 @@ fun WebLoginDialog(
     var currentUrl by remember { mutableStateOf(targetUrl) }
     var isLoading by remember { mutableStateOf(true) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webViewPooled by remember { mutableStateOf(false) }
 
     DisposableEffect(agentId) {
         onDispose {
+            // v1.7.1: a pooled agent WebView is returned to the pool
+            // alive (session/page intact), never destroyed here.
             webViewRef?.let { wv ->
-                runCatching {
-                    sessionManager.cookieManagerFor(agentId).flush()
-                    wv.stopLoading()
-                    wv.destroy()
-                }
+                sessionManager.releaseInteractiveWebView(agentId, wv, webViewPooled)
             }
             webViewRef = null
         }
@@ -83,7 +82,7 @@ fun WebLoginDialog(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isIndonesian) "Login Web: $agentName" else "Web Login: $agentName",
+                                text = if (isIndonesian) "Sesi Agen: $agentName" else "Agent Session: $agentName",
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -138,12 +137,17 @@ fun WebLoginDialog(
                 AndroidView(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     factory = { ctx ->
-                        WebView(ctx).apply {
+                        // Mount this agent's own pooled WebView when idle
+                        // so Master fixes the real page; same isolated
+                        // profile either way.
+                        val (obtained, pooled) = sessionManager.obtainInteractiveWebView(agentId)
+                        webViewPooled = pooled
+                        obtained.apply {
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             )
-                            sessionManager.configureIsolatedWebView(agentId, this)
+                            if (!pooled) sessionManager.configureIsolatedWebView(agentId, this)
                             webViewClient = object : WebViewClient() {
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     super.onPageStarted(view, url, favicon)
@@ -159,7 +163,12 @@ fun WebLoginDialog(
                                 }
                             }
                             webViewRef = this
-                            loadUrl(targetUrl)
+                            // Pooled view already on the chat page: keep
+                            // it as-is (banner/login state visible);
+                            // otherwise load the target.
+                            val cur = url.orEmpty()
+                            if (cur.isBlank() || cur == "about:blank") loadUrl(targetUrl)
+                            else { currentUrl = cur; isLoading = false }
                         }
                     },
                 )

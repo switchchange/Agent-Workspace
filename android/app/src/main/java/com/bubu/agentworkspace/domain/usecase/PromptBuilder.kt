@@ -56,7 +56,12 @@ class PromptBuilder(
         } else {
             "\n\nSkills:\n" + skills.joinToString("\n") { "- $it" }
         }
-        val effectiveRole = (rolePrompt + skillSection).trim()
+        // v1.7.1 explicit delegation protocol: a passive @mention in a
+        // reply must never trigger work; only the bracket format does.
+        val delegationRule = "\n\nAturan delegasi: mention biasa @NamaAgen dalam jawaban TIDAK memicu kerja. " +
+            "Hanya bila benar-benar perlu mendelegasikan, tulis persis format: " +
+            "[[DELEGASI: @NamaAgen | instruksi singkat]] (maks 1 delegasi per jawaban)."
+        val effectiveRole = (rolePrompt + skillSection + delegationRule).trim()
         return knowledgeUseCase.buildPromptContext(roomKnowledge, notebook, effectiveRole, userMessage)
     }
 }

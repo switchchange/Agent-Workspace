@@ -115,6 +115,44 @@ class BackupManager @Inject constructor(
         apiKeyStore.importSecrets(secrets)
     }
 
+    /**
+     * v1.7.1 P2 non-destructive self-test: AES-256-GCM round-trip of a
+     * DUMMY payload through a temp file in cacheDir (same format/key
+     * derivation as real backups). The live Room DB and secrets are
+     * never read or touched. Returns (cipherBytes, millis).
+     */
+    suspend fun selfTestRoundTrip(): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        val started = System.currentTimeMillis()
+        val passphrase = "self-test-dummy-passphrase"
+        val dummy = JSONObject()
+            .put("format", 1)
+            .put("dummy", "agent-workspace-self-test")
+            .put("createdAtMillis", started)
+            .toString().toByteArray(Charsets.UTF_8)
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val enc = Cipher.getInstance("AES/GCM/NoPadding")
+        enc.init(Cipher.ENCRYPT_MODE, deriveKey(passphrase, salt))
+        val blob = MAGIC.toByteArray() + salt + enc.iv + enc.doFinal(dummy)
+        val tmp = File(context.cacheDir, "aw-selftest-backup.awbk")
+        try {
+            tmp.writeBytes(blob)
+            val data = tmp.readBytes()
+            val magic = MAGIC.toByteArray()
+            require(data.copyOfRange(0, magic.size).contentEquals(magic)) { "bad_magic" }
+            val dec = Cipher.getInstance("AES/GCM/NoPadding")
+            dec.init(
+                Cipher.DECRYPT_MODE,
+                deriveKey(passphrase, data.copyOfRange(magic.size, magic.size + 16)),
+                GCMParameterSpec(128, data.copyOfRange(magic.size + 16, magic.size + 28)),
+            )
+            val plain = dec.doFinal(data.copyOfRange(magic.size + 28, data.size))
+            require(plain.contentEquals(dummy)) { "roundtrip_mismatch" }
+            blob.size to (System.currentTimeMillis() - started)
+        } finally {
+            tmp.delete()
+        }
+    }
+
     data class LanOffer(val host: String, val port: Int, val token: String) {
         fun code(): String = "$host:$port:$token"
         companion object {

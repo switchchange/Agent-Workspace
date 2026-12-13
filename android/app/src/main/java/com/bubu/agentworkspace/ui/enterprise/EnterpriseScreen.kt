@@ -222,6 +222,9 @@ fun EnterpriseScreen(viewModel: EnterpriseViewModel, isIndonesian: Boolean = tru
                     Button(onClick = { viewModel.fetchLan(lanCodeInput, passphrase) }) {
                         Text(t("Ambil & pulihkan dari LAN", "Fetch & restore from LAN"))
                     }
+                    OutlinedButton(onClick = { viewModel.selfTestBackup() }) {
+                        Text(t("Verifikasi integritas backup (dummy, aman)", "Verify backup integrity (dummy, safe)"))
+                    }
                 }
             }
 
@@ -355,10 +358,16 @@ fun EnterpriseScreen(viewModel: EnterpriseViewModel, isIndonesian: Boolean = tru
                         Text(t("Harian", "Daily"), style = MaterialTheme.typography.bodySmall)
                         Switch(checked = nDaily, onCheckedChange = { nDaily = it })
                     }
-                    Button(onClick = {
-                        if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        viewModel.addNotification(nTitle, nBody, nDelay, nDaily)
-                    }) { Text(t("Jadwalkan", "Schedule")) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            viewModel.addNotification(nTitle, nBody, nDelay, nDaily)
+                        }) { Text(t("Jadwalkan", "Schedule")) }
+                        OutlinedButton(onClick = {
+                            if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            viewModel.testNotification10s()
+                        }) { Text(t("Tes 10 detik", "Test in 10s")) }
+                    }
                 }
             }
             if (section == 3) items(state.notifications, key = { it.id }) { item ->

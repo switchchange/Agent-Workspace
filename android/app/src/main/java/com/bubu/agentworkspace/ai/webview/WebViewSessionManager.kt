@@ -3,6 +3,10 @@ package com.bubu.agentworkspace.ai.webview
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebViewClient
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -58,6 +62,11 @@ class WebViewSessionManager @Inject constructor(
 ) {
     companion object {
         const val IDLE_EVICT_MILLIS = 120_000L
+        /** v1.7.1 lazy pool: at most 2 headless WebViews alive at once. */
+        const val MAX_LIVE_WEBVIEWS = 2
+        /** v1.7.1 circuit breaker: 2 consecutive failures -> 5 min pause. */
+        const val BREAKER_FAILURES = 2
+        const val BREAKER_PAUSE_MILLIS = 5 * 60_000L
         private const val COOKIE_VAULT_PREFIX = "webcookie_"
     }
 
@@ -84,6 +93,10 @@ class WebViewSessionManager @Inject constructor(
     private val perAgentLocks = ConcurrentHashMap<String, Mutex>()
     val fallbackCookieMutex = Mutex()
     private var idleCleanupJob: Job? = null
+
+    // v1.7.1 circuit breaker state (in-memory; a fresh app start retries).
+    private val consecutiveFailures = ConcurrentHashMap<String, Int>()
+    private val breakerUntilMillis = ConcurrentHashMap<String, Long>()
 
     private val _sessions = MutableStateFlow<Map<String, WebAccountSession>>(emptyMap())
     val sessions: StateFlow<Map<String, WebAccountSession>> = _sessions.asStateFlow()
@@ -190,6 +203,7 @@ class WebViewSessionManager @Inject constructor(
             lastVerifiedAtMillis = now,
         )
         updateAndPersistSession(updated)
+        recordWebSuccess(agentId)
         hasCookies
     }
 
@@ -252,6 +266,40 @@ class WebViewSessionManager @Inject constructor(
         updateAndPersistSession(current.copy(status = WebSessionStatus.SESSION_EXPIRED))
     }
 
+    /** v1.7.1: auth wall seen by the classifier. Never wipes cookies/storage. */
+    fun markNeedsLogin(agentId: String) {
+        val current = _sessions.value[agentId] ?: WebAccountSession(agentId = agentId)
+        updateAndPersistSession(current.copy(status = WebSessionStatus.NEEDS_LOGIN))
+    }
+
+    /** Remaining circuit-breaker pause for [agentId], 0 when closed. */
+    fun breakerRemainingMillis(agentId: String): Long {
+        val until = breakerUntilMillis[agentId] ?: return 0L
+        val remaining = until - System.currentTimeMillis()
+        if (remaining <= 0L) {
+            breakerUntilMillis.remove(agentId)
+            consecutiveFailures.remove(agentId)
+            return 0L
+        }
+        return remaining
+    }
+
+    fun recordWebSuccess(agentId: String) {
+        consecutiveFailures.remove(agentId)
+        breakerUntilMillis.remove(agentId)
+    }
+
+    /** Returns true when this failure opened the breaker. */
+    fun recordWebFailure(agentId: String): Boolean {
+        val count = (consecutiveFailures[agentId] ?: 0) + 1
+        consecutiveFailures[agentId] = count
+        if (count >= BREAKER_FAILURES) {
+            breakerUntilMillis[agentId] = System.currentTimeMillis() + BREAKER_PAUSE_MILLIS
+            return true
+        }
+        return false
+    }
+
     fun markLoggedIn(agentId: String, chatUrl: String? = null) {
         val current = sessionFor(agentId, chatUrl)
         updateAndPersistSession(
@@ -280,33 +328,134 @@ class WebViewSessionManager @Inject constructor(
         agentId: String,
         block: suspend (WebView) -> T,
     ): T {
-        val entry = withContext(Dispatchers.Main) {
-            val existing = headlessPool[agentId]
-            if (existing != null) {
-                existing.inUse = true
-                existing.lastUsedAtMillis = System.currentTimeMillis()
-                runCatching { existing.webView.onResume() }
-                existing
-            } else {
-                val wv = WebView(appContext)
-                configureIsolatedWebView(agentId, wv)
-                wv.layout(0, 0, 1080, 1920)
-                val created = ManagedHeadlessEntry(webView = wv, inUse = true)
-                headlessPool[agentId] = created
-                ensureIdleCleanupLoop()
-                created
+        // v1.7.1 lazy pool cap: evict the least-recently-used idle
+        // WebView before creating a new one; if both slots are busy,
+        // wait for a slot instead of spawning a 3rd renderer.
+        var entry: ManagedHeadlessEntry? = null
+        while (entry == null) {
+            entry = withContext(Dispatchers.Main) {
+                val existing = headlessPool[agentId]
+                when {
+                    existing != null -> {
+                        existing.inUse = true
+                        existing.lastUsedAtMillis = System.currentTimeMillis()
+                        existing
+                    }
+                    headlessPool.size < MAX_LIVE_WEBVIEWS -> createHeadlessEntryMain(agentId)
+                    else -> {
+                        val lru = headlessPool.entries
+                            .filter { !it.value.inUse }
+                            .minByOrNull { it.value.lastUsedAtMillis }
+                        if (lru != null) {
+                            destroyPooledWebViewMain(lru.key)
+                            createHeadlessEntryMain(agentId)
+                        } else {
+                            null // both busy: wait below
+                        }
+                    }
+                }
+            }
+            if (entry == null) delay(500L)
+        }
+        val activeEntry = entry
+        withContext(Dispatchers.Main) {
+            // v1.7.1 anti-throttling: keep the working WebView VISIBLE
+            // (never GONE) at near-zero alpha, resumed, timers running,
+            // so Chromium does not freeze rAF/setTimeout/DOM streaming.
+            runCatching {
+                activeEntry.webView.visibility = View.VISIBLE
+                activeEntry.webView.alpha = 0.01f
+                activeEntry.webView.onResume()
+                activeEntry.webView.resumeTimers()
             }
         }
         return try {
-            block(entry.webView)
+            block(activeEntry.webView)
         } finally {
             withContext(Dispatchers.Main) {
-                entry.inUse = false
-                entry.lastUsedAtMillis = System.currentTimeMillis()
+                activeEntry.inUse = false
+                activeEntry.lastUsedAtMillis = System.currentTimeMillis()
                 // Per-WebView pause (never pauseTimers(), which is process-global).
-                runCatching { entry.webView.onPause() }
+                runCatching { activeEntry.webView.onPause() }
                 runCatching { cookieManagerFor(agentId).flush() }
             }
+        }
+    }
+
+    private fun createHeadlessEntryMain(agentId: String): ManagedHeadlessEntry {
+        val wv = WebView(appContext)
+        configureIsolatedWebView(agentId, wv)
+        wv.visibility = View.VISIBLE
+        wv.alpha = 0.01f
+        wv.layout(0, 0, 1080, 1920)
+        wv.webViewClient = object : WebViewClient() {
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                // Renderer killed (RAM): drop the dead view; a fresh one
+                // is created lazily on this agent's next turn. Profile
+                // cookies/storage on disk are untouched.
+                handleRenderProcessGone(agentId, view)
+                return true
+            }
+        }
+        val created = ManagedHeadlessEntry(webView = wv, inUse = true)
+        headlessPool[agentId] = created
+        ensureIdleCleanupLoop()
+        return created
+    }
+
+    /** v1.7.1: renderer died; forget that WebView (session data stays). */
+    fun handleRenderProcessGone(agentId: String, view: WebView?) {
+        val pooled = headlessPool[agentId]
+        if (pooled != null && (view == null || pooled.webView === view)) {
+            headlessPool.remove(agentId)
+            runCatching { pooled.webView.destroy() }
+        }
+    }
+
+    /**
+     * v1.7.1 interactive session dialog: mount THIS agent's pooled
+     * WebView when idle so the user sees/fixes the real page (login,
+     * banner). Returns (webView, isPooled). When a job is using it, a
+     * separate WebView on the same isolated profile is returned.
+     */
+    fun obtainInteractiveWebView(agentId: String): Pair<WebView, Boolean> {
+        val pooled = headlessPool[agentId]
+        if (pooled != null && !pooled.inUse) {
+            pooled.inUse = true
+            pooled.lastUsedAtMillis = System.currentTimeMillis()
+            runCatching {
+                (pooled.webView.parent as? ViewGroup)?.removeView(pooled.webView)
+                pooled.webView.alpha = 1f
+                pooled.webView.visibility = View.VISIBLE
+                pooled.webView.onResume()
+                pooled.webView.resumeTimers()
+            }
+            return pooled.webView to true
+        }
+        val wv = WebView(appContext)
+        configureIsolatedWebView(agentId, wv)
+        return wv to false
+    }
+
+    /** Counterpart of [obtainInteractiveWebView]; pooled views survive. */
+    fun releaseInteractiveWebView(agentId: String, webView: WebView, isPooled: Boolean) {
+        runCatching { cookieManagerFor(agentId).flush() }
+        runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+        if (isPooled) {
+            val pooled = headlessPool[agentId]
+            if (pooled != null && pooled.webView === webView) {
+                pooled.inUse = false
+                pooled.lastUsedAtMillis = System.currentTimeMillis()
+                runCatching {
+                    webView.alpha = 0.01f
+                    webView.onPause()
+                }
+                return
+            }
+        }
+        runCatching {
+            webView.stopLoading()
+            webView.destroy()
         }
     }
 

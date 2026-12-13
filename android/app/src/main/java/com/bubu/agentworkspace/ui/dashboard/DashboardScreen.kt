@@ -464,6 +464,7 @@ private fun AgentCard(
                             WebSessionStatus.SESSION_EXPIRED -> if (isIndonesian) "🔴 Session Expired" else "🔴 Session Expired"
                             WebSessionStatus.PAUSED -> if (isIndonesian) "⏸ Dijeda" else "⏸ Paused"
                             WebSessionStatus.LOGIN_REQUIRED -> if (isIndonesian) "⚪ Perlu Login Web" else "⚪ Login Required"
+                            WebSessionStatus.NEEDS_LOGIN -> if (isIndonesian) "🔴 Perlu Login — Buka Sesi Agen" else "🔴 Needs Login — Open Agent Session"
                         }
                         agent.hasApiKey -> if (isIndonesian) "🔑 Kunci siap" else "🔑 Key ready"
                         else -> if (isIndonesian) "⚠️ Tidak ada API key" else "⚠️ No API key"
@@ -511,7 +512,9 @@ private fun AgentCard(
                         modifier = Modifier.weight(1.3f).heightIn(min = 48.dp),
                     ) {
                         Text(
-                            if (agent.webSessionStatus == WebSessionStatus.LOGGED_IN) {
+                            if (agent.webSessionStatus == WebSessionStatus.NEEDS_LOGIN) {
+                                if (isIndonesian) "Buka Sesi Agen" else "Open Agent Session"
+                            } else if (agent.webSessionStatus == WebSessionStatus.LOGGED_IN) {
                                 if (isIndonesian) "Buka / Re-Login" else "Open / Re-Login"
                             } else {
                                 if (isIndonesian) "Login / Auth" else "Login / Auth"

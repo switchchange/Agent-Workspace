@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -34,6 +35,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bubu.agentworkspace.domain.model.Agent
 import com.bubu.agentworkspace.domain.model.KeepAlive
+import com.bubu.agentworkspace.domain.model.WebSessionStatus
 import com.bubu.agentworkspace.ui.wallpaper.translucentCardColors
 
 /**
@@ -51,6 +53,8 @@ fun SessionScreen(
     onGlobalChange: (enabled: Boolean, intervalMinutes: Int) -> Unit,
     onPerAgentChange: (agentId: String, enabled: Boolean, intervalMinutes: Int) -> Unit,
     onLogout: (agentId: String) -> Unit,
+    /** v1.7.1: open the interactive WebView session dialog for an agent. */
+    onOpenWebSession: ((agentId: String) -> Unit)? = null,
     // App lock (docs/11). Defaults keep the old call sites compiling;
     // MainActivity wires the real lock state. Turning the lock OFF
     // requires re-authentication — the caller enforces that.
@@ -172,6 +176,26 @@ fun SessionScreen(
                                 } else "",
                             style = MaterialTheme.typography.bodySmall,
                         )
+                        if (agent.provider.isWebBased) {
+                            Text(
+                                when (agent.webSessionStatus) {
+                                    WebSessionStatus.LOGGED_IN -> if (isIndonesian) "🟢 Sesi WebView: Logged In" else "🟢 WebView session: Logged In"
+                                    WebSessionStatus.NEEDS_LOGIN -> if (isIndonesian) "🔴 Sesi WebView: Perlu Login" else "🔴 WebView session: Needs Login"
+                                    WebSessionStatus.SESSION_EXPIRED -> if (isIndonesian) "🔴 Sesi WebView: Kedaluwarsa" else "🔴 WebView session: Expired"
+                                    WebSessionStatus.PAUSED -> if (isIndonesian) "⏸ Sesi WebView: Dijeda" else "⏸ WebView session: Paused"
+                                    WebSessionStatus.LOGIN_REQUIRED -> if (isIndonesian) "⚪ Sesi WebView: Belum Login" else "⚪ WebView session: Login Required"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            androidx.compose.material3.Button(
+                                onClick = { onOpenWebSession?.invoke(agent.id) },
+                                enabled = onOpenWebSession != null,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text(if (isIndonesian) "Buka Sesi Agen" else "Open Agent Session")
+                            }
+                        }
                         Spacer(Modifier.height(8.dp))
                         OutlinedButton(onClick = { onLogout(agent.id) }) { Text(if (isIndonesian) "Keluar dari sesi" else "Logout session") }
                     }

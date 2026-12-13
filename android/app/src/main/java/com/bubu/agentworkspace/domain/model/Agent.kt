@@ -66,6 +66,8 @@ enum class Provider {
 /** WebView account session lifecycle (Phase 3 multi-account WebView isolation). */
 enum class WebSessionStatus {
     LOGIN_REQUIRED,
+    /** v1.7.1: auth wall detected by classifier; user must open the agent session. 0 auto-retry. */
+    NEEDS_LOGIN,
     LOGGED_IN,
     SESSION_EXPIRED,
     PAUSED,

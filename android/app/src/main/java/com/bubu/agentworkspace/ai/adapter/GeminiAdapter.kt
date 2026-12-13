@@ -4,6 +4,9 @@ import android.util.Log
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -28,6 +31,29 @@ class GeminiAdapter(
 
     companion object {
         const val DEFAULT_MODEL = "gemini-3.8-flash"
+        // v1.7.1 free-tier rate pacer: at least ~4s between Gemini
+        // request starts across ALL agents (shared), so @all does not
+        // burst the free tier into 429s.
+        private val pacerMutex = Mutex()
+        @Volatile private var lastRequestStartMillis = 0L
+        private const val MIN_INTERVAL_MILLIS = 4_000L
+        private const val MAX_RETRY_AFTER_WAIT_MILLIS = 25_000L
+
+        private suspend fun pace() {
+            pacerMutex.withLock {
+                val now = System.currentTimeMillis()
+                val wait = lastRequestStartMillis + MIN_INTERVAL_MILLIS - now
+                if (wait > 0) delay(wait)
+                lastRequestStartMillis = System.currentTimeMillis()
+            }
+        }
+
+        /** Retry-After header (seconds) or Gemini body retryDelay ("30s"). Null if absent. */
+        fun parseRetryAfterMillis(header: String?, body: String): Long? {
+            header?.trim()?.toLongOrNull()?.let { return it * 1000L }
+            val m = Regex("\"retryDelay\"\s*:\s*\"(\d+(?:\.\d+)?)s\"").find(body)
+            return m?.groupValues?.get(1)?.toDoubleOrNull()?.let { (it * 1000).toLong() }
+        }
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
@@ -64,21 +90,39 @@ class GeminiAdapter(
                 )
             }
 
-            val request = Request.Builder()
-                .url("$BASE_URL/models/$effectiveModel:generateContent")
-                .addHeader("x-goog-api-key", cleanApiKey)
-                .addHeader("Content-Type", "application/json")
-                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            val (code, responseBody) = withContext(Dispatchers.IO) {
-                client.newCall(request).execute().use { response ->
-                    response.code to (response.body?.string().orEmpty())
+            var code = 0
+            var responseBody = ""
+            var retryAfterMillis: Long? = null
+            // v1.7.1: on 429 read Retry-After first; wait+retry once when
+            // the wait is sane, otherwise surface it and let the caller
+            // fall back (Smart Switch) instead of hammering the quota.
+            for (attempt in 0..1) {
+                pace()
+                val request = Request.Builder()
+                    .url("$BASE_URL/models/$effectiveModel:generateContent")
+                    .addHeader("x-goog-api-key", cleanApiKey)
+                    .addHeader("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                val triple = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response ->
+                        Triple(response.code, response.body?.string().orEmpty(), response.header("Retry-After"))
+                    }
                 }
+                code = triple.first; responseBody = triple.second
+                retryAfterMillis = if (code == 429) parseRetryAfterMillis(triple.third, responseBody) else null
+                val wait = retryAfterMillis
+                if (code == 429 && attempt == 0 && wait != null && wait in 1..MAX_RETRY_AFTER_WAIT_MILLIS) {
+                    delay(wait)
+                    continue
+                }
+                break
             }
             val elapsed = System.currentTimeMillis() - started
             if (code !in 200..299) {
                 usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
-                return AdapterResult(ok = false, responseMillis = elapsed, error = describeHttpError(code, responseBody))
+                val suffix = retryAfterMillis?.let { " (Retry-After ${it / 1000} dtk)" }.orEmpty()
+                return AdapterResult(ok = false, responseMillis = elapsed, error = describeHttpError(code, responseBody) + suffix)
             }
             val json = JSONObject(responseBody)
             val parts = json.optJSONArray("candidates")

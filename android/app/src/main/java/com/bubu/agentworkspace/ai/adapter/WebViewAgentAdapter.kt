@@ -1,6 +1,7 @@
 package com.bubu.agentworkspace.ai.adapter
 
 import android.graphics.Bitmap
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -18,17 +19,26 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
- * Headless WebView Automation Adapter (Phase 3 / 4.txt) for web-only AI accounts
+ * Headless WebView Automation Adapter for web-only AI accounts
  * (e.g. Muse via WebView) without official REST APIs.
  *
- * Capabilities:
- * - Isolated per-account cookies & storage via [WebViewSessionManager] (`ProfileStore` +
- *   encrypted cookie vault fallback).
- * - Pause / Resume controls (`pause()`, `resume()`, `isPaused`).
- * - JavaScript DOM injection: detects login walls/expired sessions, populates React/Vue
- *   `<textarea>` or `contenteditable` composers, clicks Send (or dispatches Enter),
- *   and polls DOM until the new assistant message finishes streaming and stabilizes.
- * - Graceful timeouts and counts-only telemetry via [UsageRecorder].
+ * v1.7.1 (Gemini Carbon consultation):
+ * - The AW-XXXXXXXX marker is ONLY a DOM anchor in the user bubble
+ *   ("[Ref: AW-...]"); the assistant is never forced to repeat it.
+ *   The reply is the first assistant node AFTER that anchor in DOM
+ *   order. Fail-closed: an unverified reply is rejected, never an
+ *   old message dressed up as a new one.
+ * - composer_not_found runs a JS classifier first (url, readyState,
+ *   hasComposer, isAuthWall, hasBlockingModal) and never wipes
+ *   cookies/storage. Auth wall -> NEEDS_LOGIN + "Buka Sesi Agen",
+ *   0 retry. Modal / stray URL -> max 1 soft navigation.
+ * - Two-phase polling: ack max 20s (user bubble + streaming/new
+ *   assistant bubble), then streaming poll 800ms, hard cap 120s,
+ *   done when text stable 2.5s and generating indicator gone.
+ * - Timeout: max 1 retry, and only after checking the AW bubble is
+ *   NOT already in the DOM (never send the prompt twice). Two
+ *   consecutive failures open a 5-minute circuit breaker in
+ *   [WebViewSessionManager]; @all then skips instantly with a warning.
  */
 class WebViewAgentAdapter(
     override val agentId: String,
@@ -40,10 +50,12 @@ class WebViewAgentAdapter(
 ) : AgentAdapter {
 
     companion object {
-        const val DEFAULT_TIMEOUT_MILLIS = 90_000L
+        const val DEFAULT_TIMEOUT_MILLIS = 175_000L
         private const val PAGE_LOAD_TIMEOUT_MILLIS = 25_000L
-        private const val POLL_INTERVAL_MILLIS = 850L
-        private const val STABLE_TICKS_REQUIRED = 3
+        private const val POLL_INTERVAL_MILLIS = 800L
+        private const val ACK_TIMEOUT_MILLIS = 20_000L
+        private const val STREAM_HARD_CAP_MILLIS = 120_000L
+        private const val STABLE_MILLIS = 2_500L
     }
 
     val isPaused: Boolean
@@ -69,13 +81,27 @@ class WebViewAgentAdapter(
         if (session.status == WebSessionStatus.LOGIN_REQUIRED) {
             return AdapterResult(ok = false, error = "web_login_required")
         }
+        if (session.status == WebSessionStatus.NEEDS_LOGIN) {
+            return AdapterResult(
+                ok = false,
+                error = "needs_login: sesi perlu login — tekan Buka Sesi Agen untuk agen ini",
+            )
+        }
         if (session.status == WebSessionStatus.SESSION_EXPIRED) {
             return AdapterResult(ok = false, error = "session_expired")
         }
+        val breakerMs = sessionManager.breakerRemainingMillis(agentId)
+        if (breakerMs > 0L) {
+            return AdapterResult(
+                ok = false,
+                error = "circuit_breaker_open: agen dijeda ${(breakerMs + 59_999L) / 60_000L} menit " +
+                    "setelah 2 kegagalan beruntun — lewati dulu, atau Buka Sesi Agen",
+            )
+        }
 
         val marker = "AW-" + java.util.UUID.randomUUID().toString().take(8).uppercase()
-        val fullPrompt = buildEffectivePrompt(text) +
-            "\n\n[Penanda verifikasi $marker: akhiri jawabanmu dengan baris persis: $marker]" 
+        // Anchor only: do NOT instruct the model to repeat the marker.
+        val fullPrompt = buildEffectivePrompt(text) + "\n\n[Ref: $marker]"
         if (fullPrompt.isBlank()) {
             return AdapterResult(ok = false, error = "empty_prompt")
         }
@@ -90,6 +116,9 @@ class WebViewAgentAdapter(
             }
         }
     }
+
+    private fun fail(startedMillis: Long, error: String): AdapterResult =
+        AdapterResult(ok = false, responseMillis = System.currentTimeMillis() - startedMillis, error = error)
 
     private suspend fun executeWebTurn(
         prompt: String,
@@ -106,18 +135,17 @@ class WebViewAgentAdapter(
                 sessionManager.withHeadlessWebView(agentId) { webView ->
                     ensureChatPageLoaded(webView, targetUrl)
 
-                    // 1. Wait for SPA hydration: baseline must be stable and
-                    // composer present, otherwise an old message appearing
-                    // late looks like a new reply (the "nyasar" bug).
-                    var stateJson = evalJson(webView, buildInspectPageJs())
+                    // 1. Classify the page; wait briefly for SPA hydration
+                    //    while the baseline (message count/last text) settles.
+                    var state = evalJson(webView, buildInspectJs(marker))
                     var stableBaseline = 0
                     var baselineKey = ""
                     var waitedMs = 0L
                     while (waitedMs < 12_000L) {
-                        if (stateJson.optBoolean("loginWall", false)) break
-                        val key = stateJson.optInt("messageCount", 0).toString() + "|" +
-                            stateJson.optString("lastText", "").hashCode().toString()
-                        if (stateJson.optBoolean("hasComposer", false) && key == baselineKey) {
+                        if (state.optBoolean("isAuthWall", false)) break
+                        val key = state.optInt("messageCount", 0).toString() + "|" +
+                            state.optString("lastText", "").hashCode().toString()
+                        if (state.optBoolean("hasComposer", false) && key == baselineKey) {
                             stableBaseline++
                             if (stableBaseline >= 2) break
                         } else {
@@ -125,89 +153,122 @@ class WebViewAgentAdapter(
                             stableBaseline = 0
                         }
                         delay(700L); waitedMs += 700L
-                        stateJson = evalJson(webView, buildInspectPageJs())
+                        state = evalJson(webView, buildInspectJs(marker))
                     }
-                    if (stateJson.optBoolean("loginWall", false)) {
-                        sessionManager.markSessionExpired(agentId)
-                        return@withHeadlessWebView AdapterResult(
-                            ok = false,
-                            responseMillis = System.currentTimeMillis() - startedMillis,
-                            error = "session_expired",
-                        )
-                    }
-                    val baselineCount = stateJson.optInt("messageCount", 0)
-                    val baselineLastText = stateJson.optString("lastText", "")
 
-                    // 2. Inject prompt; composer_not_found -> reload + retry (max 3).
-                    var injected = evalJson(webView, buildSubmitPromptJs(prompt))
-                    var submitAttempts = 1
-                    while (!injected.optBoolean("ok", false) &&
-                        injected.optString("error", "") == "composer_not_found" &&
-                        submitAttempts < 3
-                    ) {
-                        withContext(Dispatchers.Main) { webView.reload() }
-                        delay(2_500L)
-                        submitAttempts++
-                        injected = evalJson(webView, buildSubmitPromptJs(prompt))
-                    }
-                    if (!injected.optBoolean("ok", false)) {
-                        val errCode = injected.optString("error", "composer_not_found")
-                        if (errCode == "session_expired") {
-                            sessionManager.markSessionExpired(agentId)
-                        }
-                        return@withHeadlessWebView AdapterResult(
-                            ok = false,
-                            responseMillis = System.currentTimeMillis() - startedMillis,
-                            error = errCode,
+                    // 2. Auth wall: NEEDS_LOGIN, 0 retry, session untouched.
+                    if (state.optBoolean("isAuthWall", false)) {
+                        sessionManager.markNeedsLogin(agentId)
+                        return@withHeadlessWebView fail(
+                            startedMillis,
+                            "needs_login: halaman login terdeteksi (${state.optString("url", "")}) — tekan Buka Sesi Agen",
                         )
                     }
 
-                    // 3. Poll DOM until new assistant response appears and stabilizes
-                    var lastCandidate = ""
-                    var stableTicks = 0
-                    while (true) {
-                        delay(POLL_INTERVAL_MILLIS)
-                        val poll = evalJson(webView, buildInspectPageJs())
-                        if (poll.optBoolean("loginWall", false)) {
-                            sessionManager.markSessionExpired(agentId)
-                            return@withHeadlessWebView AdapterResult(
-                                ok = false,
-                                responseMillis = System.currentTimeMillis() - startedMillis,
-                                error = "session_expired",
+                    // 3. No composer: classifier decides. Modal or stray
+                    //    URL -> ONE soft navigation + page-finished +
+                    //    hydration, then re-classify. Cookies stay.
+                    if (!state.optBoolean("hasComposer", false)) {
+                        softNavigate(webView, targetUrl)
+                        state = evalJson(webView, buildInspectJs(marker))
+                        if (state.optBoolean("isAuthWall", false)) {
+                            sessionManager.markNeedsLogin(agentId)
+                            return@withHeadlessWebView fail(
+                                startedMillis,
+                                "needs_login: halaman login terdeteksi (${state.optString("url", "")}) — tekan Buka Sesi Agen",
                             )
                         }
-                        val count = poll.optInt("messageCount", 0)
-                        val latest = poll.optString("lastText", "").trim()
-                        val streaming = poll.optBoolean("streaming", false)
-                        val hasNewReply = latest.isNotEmpty() &&
-                            latest.contains(marker) &&
-                            (count > baselineCount || latest != baselineLastText)
+                        if (!state.optBoolean("hasComposer", false)) {
+                            return@withHeadlessWebView fail(
+                                startedMillis,
+                                "composer_not_found (url=${state.optString("url", "?")}, " +
+                                    "ready=${state.optString("readyState", "?")}, " +
+                                    "modal=${state.optBoolean("hasBlockingModal", false)}) — Buka Sesi Agen untuk cek manual",
+                            )
+                        }
+                    }
 
-                        if (hasNewReply) {
-                            if (latest == lastCandidate && !streaming) {
-                                stableTicks++
-                                if (stableTicks >= STABLE_TICKS_REQUIRED) {
+                    // 4. Submit once, then ack/stream phases. One retry
+                    //    total, only if the AW bubble never reached DOM.
+                    var submitted = false
+                    var attempt = 0
+                    while (true) {
+                        attempt++
+                        if (!submitted) {
+                            val injected = evalJson(webView, buildSubmitPromptJs(prompt))
+                            if (!injected.optBoolean("ok", false)) {
+                                val err = injected.optString("error", "composer_not_found")
+                                if (err == "session_expired") sessionManager.markNeedsLogin(agentId)
+                                return@withHeadlessWebView fail(startedMillis, err)
+                            }
+                            submitted = true
+                        }
+                        // Phase 1: ack (user bubble + streaming/new reply).
+                        val ackDeadline = System.currentTimeMillis() + ACK_TIMEOUT_MILLIS
+                        var acked = false
+                        var anchorSeen = false
+                        while (System.currentTimeMillis() < ackDeadline) {
+                            delay(POLL_INTERVAL_MILLIS)
+                            val poll = evalJson(webView, buildInspectJs(marker))
+                            if (poll.optBoolean("isAuthWall", false)) {
+                                sessionManager.markNeedsLogin(agentId)
+                                return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
+                            }
+                            anchorSeen = poll.optBoolean("anchorFound", false)
+                            if (anchorSeen &&
+                                (poll.optBoolean("streaming", false) ||
+                                    poll.optString("replyText", "").isNotBlank())
+                            ) {
+                                acked = true
+                                break
+                            }
+                        }
+                        if (!acked && !anchorSeen && attempt < 2) {
+                            // Bubble never entered DOM: safe to resend once.
+                            submitted = false
+                            continue
+                        }
+                        if (!acked && !anchorSeen) {
+                            return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (ack)")
+                        }
+                        // Phase 2: streaming, 800ms poll, 120s hard cap,
+                        // done = stable 2.5s + generating indicator gone.
+                        val streamDeadline = System.currentTimeMillis() + STREAM_HARD_CAP_MILLIS
+                        var lastText = ""
+                        var stableSince = 0L
+                        while (System.currentTimeMillis() < streamDeadline) {
+                            delay(POLL_INTERVAL_MILLIS)
+                            val poll = evalJson(webView, buildInspectJs(marker))
+                            if (poll.optBoolean("isAuthWall", false)) {
+                                sessionManager.markNeedsLogin(agentId)
+                                return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
+                            }
+                            val reply = cleanReply(poll.optString("replyText", ""), marker)
+                            val streaming = poll.optBoolean("streaming", false)
+                            if (reply.isNotBlank() && reply == lastText && !streaming) {
+                                if (stableSince == 0L) stableSince = System.currentTimeMillis()
+                                if (System.currentTimeMillis() - stableSince >= STABLE_MILLIS) {
                                     val elapsed = System.currentTimeMillis() - startedMillis
-                                    val estIn = (prompt.length / 4L).coerceAtLeast(1L)
-                                    val cleanReply = latest.replace(marker, "").trim()
-                                    val estOut = (cleanReply.length / 4L).coerceAtLeast(1L)
                                     return@withHeadlessWebView AdapterResult(
                                         ok = true,
-                                        replyText = cleanReply,
-                                        text = cleanReply,
-                                        tokensIn = estIn,
-                                        tokensOut = estOut,
+                                        replyText = reply,
+                                        text = reply,
+                                        tokensIn = (prompt.length / 4L).coerceAtLeast(1L),
+                                        tokensOut = (reply.length / 4L).coerceAtLeast(1L),
                                         responseMillis = elapsed,
                                     )
                                 }
                             } else {
-                                lastCandidate = latest
-                                stableTicks = 0
+                                lastText = reply
+                                stableSince = 0L
                             }
                         }
+                        // Stream cap hit. Prompt is already in DOM, so a
+                        // resend would duplicate it: fail closed instead.
+                        return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream)")
                     }
                     @Suppress("UNREACHABLE_CODE")
-                    AdapterResult(ok = false, error = "timeout")
+                    fail(startedMillis, "timeout")
                 }
             }
 
@@ -216,32 +277,81 @@ class WebViewAgentAdapter(
             }
 
             val elapsed = System.currentTimeMillis() - startedMillis
-            if (timedResult == null) {
-                usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
-                AdapterResult(ok = false, responseMillis = elapsed, error = "webview_reply_not_verified_timeout")
-            } else if (timedResult.ok) {
+            val result = timedResult
+                ?: AdapterResult(ok = false, responseMillis = elapsed, error = "webview_reply_not_verified_timeout")
+            if (result.ok) {
+                sessionManager.recordWebSuccess(agentId)
                 usageRecorder.record(
                     agentId,
                     AgentUsageDelta(
                         messagesSent = 1,
                         messagesReceived = 1,
-                        tokensIn = timedResult.tokensIn,
-                        tokensOut = timedResult.tokensOut,
+                        tokensIn = result.tokensIn,
+                        tokensOut = result.tokensOut,
                         apiCalls = 1,
-                        responseMillis = timedResult.responseMillis,
+                        responseMillis = result.responseMillis,
                     ),
                 )
-                timedResult
             } else {
+                // needs_login is a user-action state, not a breaker fault.
+                if (!result.error.orEmpty().startsWith("needs_login")) {
+                    sessionManager.recordWebFailure(agentId)
+                }
                 usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
-                timedResult
             }
+            result
         } catch (_: Exception) {
             val elapsed = System.currentTimeMillis() - startedMillis
+            sessionManager.recordWebFailure(agentId)
             usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
             AdapterResult(ok = false, responseMillis = elapsed, error = "webview_error")
         }
     }
+
+    private fun cleanReply(raw: String, marker: String): String =
+        raw.replace("[Ref: $marker]", "").replace(marker, "").trim()
+
+    private fun pageClient(onFinished: (() -> Unit)? = null): WebViewClient =
+        object : WebViewClient() {
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                onFinished?.invoke()
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) onFinished?.invoke()
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                sessionManager.handleRenderProcessGone(agentId, view)
+                onFinished?.invoke()
+                return true
+            }
+        }
+
+    private suspend fun loadAndWait(webView: WebView, targetUrl: String) {
+        val pageFinished = CompletableDeferred<Boolean>()
+        withContext(Dispatchers.Main) {
+            webView.webViewClient = pageClient {
+                if (!pageFinished.isCompleted) pageFinished.complete(true)
+            }
+            webView.loadUrl(targetUrl)
+        }
+        withTimeoutOrNull(PAGE_LOAD_TIMEOUT_MILLIS) { pageFinished.await() }
+        delay(2_000L) // SPA hydration
+    }
+
+    /** One soft navigation back to the chat URL; session/cookies intact. */
+    private suspend fun softNavigate(webView: WebView, targetUrl: String) = loadAndWait(webView, targetUrl)
 
     private suspend fun ensureChatPageLoaded(webView: WebView, targetUrl: String) {
         val alreadyOnTarget = withContext(Dispatchers.Main) {
@@ -252,34 +362,7 @@ class WebViewAgentAdapter(
             delay(250L)
             return
         }
-        val pageFinished = CompletableDeferred<Boolean>()
-        withContext(Dispatchers.Main) {
-            webView.webViewClient = object : WebViewClient() {
-                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    super.onPageStarted(view, url, favicon)
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    if (!pageFinished.isCompleted) pageFinished.complete(true)
-                }
-
-                override fun onReceivedError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    error: WebResourceError?,
-                ) {
-                    super.onReceivedError(view, request, error)
-                    if (request?.isForMainFrame == true && !pageFinished.isCompleted) {
-                        pageFinished.complete(false)
-                    }
-                }
-            }
-            webView.loadUrl(targetUrl)
-        }
-        withTimeoutOrNull(PAGE_LOAD_TIMEOUT_MILLIS) { pageFinished.await() }
-        // Allow SPA hydration (React / Next.js / Vue chat UI)
-        delay(1_200L)
+        loadAndWait(webView, targetUrl)
     }
 
     private suspend fun evalJson(webView: WebView, script: String): JSONObject =
@@ -297,7 +380,6 @@ class WebViewAgentAdapter(
         if (trimmed.isEmpty() || trimmed == "null") return JSONObject()
         return runCatching {
             if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
-                // evaluateJavascript double-encodes string returns
                 val unwrapped = JSONObject("{\"v\":$trimmed}").optString("v", "{}")
                 JSONObject(unwrapped)
             } else {
@@ -315,18 +397,28 @@ class WebViewAgentAdapter(
         }
     }
 
-    private fun buildInspectPageJs(): String = """
+    /**
+     * Classifier + anchor inspect in one pass.
+     * Anchor: smallest element containing the marker text (the user
+     * bubble). Reply: first assistant node after the anchor in DOM
+     * order that does not contain the anchor/marker prompt itself.
+     */
+    private fun buildInspectJs(marker: String): String {
+        val markerJson = JSONObject.quote(marker)
+        return """
         (function() {
           try {
-            var href = (window.location && window.location.href || '').toLowerCase();
-            var hasPassword = !!document.querySelector('input[type="password"]');
+            var marker = $markerJson;
+            var href = (window.location && window.location.href || '');
+            var lower = href.toLowerCase();
             var composer = document.querySelector(
               'textarea:not([disabled]), div[contenteditable="true"], [role="textbox"]'
             );
-            var isAuthPath = /\/(login|signin|sign-in|auth|oauth)(\b|\/|\?)/.test(href);
-            if ((hasPassword && !composer) || (isAuthPath && !composer)) {
-              return JSON.stringify({ loginWall: true, messageCount: 0, lastText: '', streaming: false, hasComposer: false });
-            }
+            var hasPassword = !!document.querySelector('input[type="password"]');
+            var isAuthPath = /\/(login|signin|sign-in|auth|oauth)(\b|\/|\?)/.test(lower);
+            var isAuthWall = !composer && (hasPassword || isAuthPath ||
+              /login|sign in|masuk/i.test((location.pathname || '') + ' ' + (document.title || '')));
+            var hasBlockingModal = !!document.querySelector('[role="dialog"], .modal, [data-state="open"]');
             var selectors = [
               '[data-message-author-role="assistant"]',
               '[data-role="assistant"]',
@@ -351,21 +443,58 @@ class WebViewAgentAdapter(
               var lastNode = nodes[nodes.length - 1];
               lastText = (lastNode.innerText || lastNode.textContent || '').trim();
             }
+            // Find anchor: text node containing marker -> its element.
+            var anchor = null;
+            if (document.body) {
+              var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+              var tn;
+              while ((tn = walker.nextNode())) {
+                if (tn.nodeValue && tn.nodeValue.indexOf(marker) >= 0) {
+                  anchor = tn.parentElement;
+                  break;
+                }
+              }
+            }
+            var replyText = '';
+            if (anchor) {
+              for (var j = 0; j < nodes.length; j++) {
+                var node = nodes[j];
+                if (node === anchor || node.contains(anchor) || anchor.contains(node)) continue;
+                var pos = anchor.compareDocumentPosition(node);
+                if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+                  var t = (node.innerText || node.textContent || '').trim();
+                  // Skip a node that is just our own prompt echoed back.
+                  // Keep the LAST assistant node after the anchor:
+                  // streaming appends to / replaces it as it grows.
+                  if (t && t.indexOf(marker) < 0) { replyText = t; }
+                  else if (t && t.length > marker.length + 20) { replyText = t; }
+                }
+              }
+            }
             var stopBtn = document.querySelector(
               'button[aria-label*="Stop" i], button[data-testid*="stop" i], [class*="streaming" i]'
             );
             return JSON.stringify({
-              loginWall: false,
+              url: href,
+              readyState: document.readyState,
+              hasComposer: !!composer,
+              isAuthWall: !!isAuthWall,
+              hasBlockingModal: hasBlockingModal,
+              loginWall: !!isAuthWall,
               messageCount: nodes.length,
               lastText: lastText,
-              streaming: !!stopBtn,
-              hasComposer: !!composer
+              anchorFound: !!anchor,
+              replyText: replyText,
+              streaming: !!stopBtn
             });
           } catch (e) {
-            return JSON.stringify({ loginWall: false, messageCount: 0, lastText: '', streaming: false, hasComposer: false });
+            return JSON.stringify({ url: '', readyState: '', hasComposer: false, isAuthWall: false,
+              hasBlockingModal: false, loginWall: false, messageCount: 0, lastText: '',
+              anchorFound: false, replyText: '', streaming: false });
           }
         })();
-    """.trimIndent()
+        """.trimIndent()
+    }
 
     private fun buildSubmitPromptJs(prompt: String): String {
         val escapedPrompt = JSONObject.quote(prompt)

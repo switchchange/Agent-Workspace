@@ -143,6 +143,11 @@ class OfficeViewModel @Inject constructor(
     val state: StateFlow<OfficeUiState> = _state.asStateFlow()
 
     private val queueUseCase = TicketQueueUseCase()
+    // v1.7.1: split semaphores — slow WebView turns must not block the
+    // fast API agents (head-of-line blocking), and only one Chromium
+    // renderer works at a time. Shared across messages.
+    private val apiSemaphore = Semaphore(2)
+    private val webViewSemaphore = Semaphore(1)
     private var activeCollectedChannelId: String? = null
     private var messagesJob: Job? = null
     private var ticketsJob: Job? = null
@@ -467,7 +472,11 @@ class OfficeViewModel @Inject constructor(
                 .mapNotNull { id -> _state.value.agents.firstOrNull { it.id == id } }
                 .filter { agent ->
                     !isAllMention || agent.hasApiKey ||
-                        (agent.provider.isWebBased && agent.webSessionStatus == WebSessionStatus.LOGGED_IN)
+                        (agent.provider.isWebBased &&
+                            (agent.webSessionStatus == WebSessionStatus.LOGGED_IN ||
+                                // NEEDS_LOGIN joins @all only to fail
+                                // instantly with a visible warning.
+                                agent.webSessionStatus == WebSessionStatus.NEEDS_LOGIN))
                 }
                 .take(10) // same cap as Broadcast (docs/03 §1)
             for (agent in agentTargets) {
@@ -484,6 +493,7 @@ class OfficeViewModel @Inject constructor(
                 hop = 0,
                 visited = visited,
                 allowFallback = true,
+                delegationBudget = java.util.concurrent.atomic.AtomicInteger(4),
             )
             refreshWaitingNames()
 
@@ -506,11 +516,13 @@ class OfficeViewModel @Inject constructor(
         hop: Int,
         visited: MutableSet<String>,
         allowFallback: Boolean,
+        delegationBudget: java.util.concurrent.atomic.AtomicInteger =
+            java.util.concurrent.atomic.AtomicInteger(4),
     ) {
-        val semaphore = Semaphore(3)
         val outcomes = coroutineScope {
             targets.map { agent ->
                 async {
+                    val semaphore = if (agent.provider.isWebBased) webViewSemaphore else apiSemaphore
                     semaphore.withPermit {
                         agent to dispatchOneWithRetry(channelId, prompt, agent)
                     }
@@ -545,30 +557,42 @@ class OfficeViewModel @Inject constructor(
                 }
             }
         }
-        // Delegation: @NamaAgen inside an agent reply forwards the task.
+        // v1.7.1 explicit delegation ONLY: [[DELEGASI: @NamaAgen | instruksi]]
+        // A passive @mention in discussion never triggers work. Turn
+        // budget: max 4 delegation calls per user message, hop <= 2,
+        // visited set anti-loop (all retained).
         if (hop < 2) {
+            val pattern = Regex(
+                "\\[\\[DELEGASI:\\s*@([^\\]|]+?)\\s*\\|\\s*([^\\]]+)\\]\\]",
+                RegexOption.IGNORE_CASE,
+            )
             val delegated = mutableListOf<Pair<Agent, String>>()
             for ((agent, outcome) in outcomes) {
                 if (outcome !is AgentDispatch.Result.Delivered) continue
                 val reply = outcome.text.orEmpty()
-                for (candidate in _state.value.agents) {
+                for (match in pattern.findAll(reply)) {
+                    val name = match.groupValues[1].trim()
+                    val instruction = match.groupValues[2].trim()
+                    val candidate = _state.value.agents.firstOrNull {
+                        it.name.equals(name, ignoreCase = true)
+                    } ?: continue
                     if (candidate.id == agent.id || candidate.id in visited) continue
-                    if (reply.contains("@" + candidate.name, ignoreCase = true)) {
-                        visited += candidate.id
-                        delegated += candidate to reply
-                    }
+                    if (delegationBudget.getAndDecrement() <= 0) break
+                    visited += candidate.id
+                    delegated += candidate to instruction
                 }
             }
-            for ((candidate, reply) in delegated) {
+            for ((candidate, instruction) in delegated) {
                 workingTracker.markWaiting(candidate.id)
                 refreshWaitingNames()
                 dispatchAgentsParallel(
                     channelId = channelId,
-                    prompt = "Delegasi dari agen lain:\n$reply\n\nTolong kerjakan bagianmu sesuai peranmu.",
+                    prompt = "Delegasi eksplisit untukmu: $instruction\n\nTolong kerjakan sesuai peranmu.",
                     targets = listOf(candidate),
                     hop = hop + 1,
                     visited = visited,
                     allowFallback = false,
+                    delegationBudget = delegationBudget,
                 )
                 workingTracker.clearWaiting(candidate.id)
                 refreshWaitingNames()
@@ -584,10 +608,13 @@ class OfficeViewModel @Inject constructor(
         adapterFactory.ensureAdapter(agent.id)
         var outcome = agentDispatch.dispatch(agent.id, channelId, "", prompt)
         var attempt = 1
-        while (outcome is AgentDispatch.Result.Failed && attempt < 3 &&
-            (outcome.error.contains("503") || outcome.error.contains("timeout") ||
-                outcome.error.contains("composer_not_found") ||
-                outcome.error.contains("webview_reply_not_verified"))
+        // v1.7.1: WebView turns retry internally (ack resend guard +
+        // circuit breaker); an outer retry would re-send the prompt.
+        // API agents retry 503/timeout; 429 already waited Retry-After
+        // inside GeminiAdapter before quota fallback.
+        while (!agent.provider.isWebBased &&
+            outcome is AgentDispatch.Result.Failed && attempt < 3 &&
+            (outcome.error.contains("503") || outcome.error.contains("timeout"))
         ) {
             delay(1_500L * attempt)
             attempt++
