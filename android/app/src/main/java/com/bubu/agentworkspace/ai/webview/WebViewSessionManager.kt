@@ -357,7 +357,7 @@ class WebViewSessionManager @Inject constructor(
             }
             if (entry == null) delay(500L)
         }
-        val activeEntry = entry
+        val activeEntry = entry ?: error("webview_pool_unavailable")
         withContext(Dispatchers.Main) {
             // v1.7.1 anti-throttling: keep the working WebView VISIBLE
             // (never GONE) at near-zero alpha, resumed, timers running,
