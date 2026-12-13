@@ -52,11 +52,14 @@ class OpenAiAdapter(
                 messages.put(JSONObject().put("role", "system").put("content", sys))
             }
             messages.put(JSONObject().put("role", "user").put("content", text))
-            val body = JSONObject()
+            val bodyJson = JSONObject()
                 .put("model", effectiveModel)
                 .put("messages", messages)
                 .put("max_tokens", 4096)
-                .toString()
+            if (cleanBaseUrl.contains("openrouter", ignoreCase = true)) {
+                bodyJson.put("reasoning", JSONObject().put("exclude", true))
+            }
+            val body = bodyJson.toString()
             val request = Request.Builder()
                 .url("$cleanBaseUrl/chat/completions")
                 .addHeader("Authorization", "Bearer $cleanApiKey")
@@ -86,9 +89,13 @@ class OpenAiAdapter(
                 message?.optString(name, "")?.trim()
                     ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
                     .orEmpty()
+            // v1.7.4: reasoning fields are NEVER the reply. Falling back
+            // to them posted the model's internal monologue as a clean
+            // success (OpenRouter leak, 13 Des simulation).
             val reply = cleanField("content")
-                .ifEmpty { cleanField("reasoning_content") }
-                .ifEmpty { cleanField("reasoning") }
+            val hasReasoningOnly = reply.isEmpty() &&
+                (cleanField("reasoning_content").isNotEmpty() ||
+                    cleanField("reasoning").isNotEmpty())
             val usage = json.optJSONObject("usage")
             val tokensIn = usage?.optLong("prompt_tokens", 0) ?: 0
             val tokensOut = usage?.optLong("completion_tokens", 0) ?: 0
@@ -97,7 +104,14 @@ class OpenAiAdapter(
             val replyText = reply.takeIf { it.isNotBlank() }
             if (replyText == null) {
                 usageRecorder.record(agentId, AgentUsageDelta(apiCalls = 1, errors = 1, responseMillis = elapsed))
-                return AdapterResult(ok = false, responseMillis = elapsed, error = "empty_reply: provider membalas kosong (token habis untuk reasoning?)")
+                return AdapterResult(
+                    ok = false, responseMillis = elapsed,
+                    error = if (hasReasoningOnly) {
+                        "reasoning_leak: provider hanya mengirim penalaran internal, content kosong"
+                    } else {
+                        "empty_reply: provider membalas kosong (token habis untuk reasoning?)"
+                    },
+                )
             }
             usageRecorder.record(
                 agentId,

@@ -27,7 +27,7 @@ class AgentDispatch(
     private val ensureAdapter: (suspend (String) -> AgentAdapter?)? = null,
 ) {
     sealed interface Result {
-        data class Delivered(val text: String?, val injectedEntryIds: List<String>) : Result
+        data class Delivered(val text: String?, val injectedEntryIds: List<String>, val warning: String? = null) : Result
         data class NoAdapter(val injectedEntryIds: List<String> = emptyList()) : Result
         data class Failed(val error: String, val injectedEntryIds: List<String>) : Result
     }
@@ -51,11 +51,22 @@ class AgentDispatch(
             try {
                 val result = adapter.sendMessage(prompt)
                 val replyText = (result.text ?: result.replyText)?.trim()
-                if (result.ok && !replyText.isNullOrEmpty() &&
+                val cleaned = if (result.ok && !replyText.isNullOrEmpty() &&
                     !replyText.equals("null", ignoreCase = true) &&
                     replyText != "(Empty response)"
-                ) {
-                    Result.Delivered(replyText, injectedIds)
+                ) ReasoningLeakFilter.clean(replyText) else null
+                if (cleaned != null) {
+                    // v1.7.4: leaked reasoning is flagged in the body and
+                    // in the banner, never counted as a clean success.
+                    val body = if (cleaned.warning != null) {
+                        "[⚠️ ${cleaned.warning} — berhasil dengan catatan, bukan sukses bersih]\n\n" + cleaned.text
+                    } else cleaned.text
+                    Result.Delivered(body, injectedIds, cleaned.warning)
+                } else if (result.ok && !replyText.isNullOrEmpty()) {
+                    Result.Failed(
+                        "reasoning_leak: balasan hanya berisi penalaran internal tanpa jawaban bersih",
+                        injectedIds,
+                    )
                 } else if (result.ok) {
                     // v1.7.3: an empty/"null" reply is a failure, never a
                     // delivered success (banner/Monitor honesty).

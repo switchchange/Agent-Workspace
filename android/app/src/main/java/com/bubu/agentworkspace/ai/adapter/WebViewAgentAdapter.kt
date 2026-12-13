@@ -50,7 +50,7 @@ class WebViewAgentAdapter(
 ) : AgentAdapter {
 
     companion object {
-        const val DEFAULT_TIMEOUT_MILLIS = 175_000L
+        const val DEFAULT_TIMEOUT_MILLIS = 240_000L
         private const val PAGE_LOAD_TIMEOUT_MILLIS = 25_000L
         private const val POLL_INTERVAL_MILLIS = 800L
         private const val ACK_TIMEOUT_MILLIS = 20_000L
@@ -253,7 +253,8 @@ class WebViewAgentAdapter(
                         // done = stable 2.5s + generating indicator gone.
                         val streamStarted = System.currentTimeMillis()
                         val streamCap = adaptiveStreamCapMillis()
-                        val streamDeadline = streamStarted + streamCap
+                        var streamDeadline = streamStarted + streamCap
+                        var streamEmptyRetried = false
                         var streamPolls = 0
                         var streamMaxReplyLen = 0
                         var lastStreaming = false
@@ -269,14 +270,26 @@ class WebViewAgentAdapter(
                             }
                             val reply = cleanReply(poll.optString("replyText", ""), marker)
                             val streaming = poll.optBoolean("streaming", false)
-                            // v1.7.3: mass @all WebView turns are serial;
-                            // if 45s pass with no reply text and no
-                            // streaming indicator, fail honestly instead
-                            // of burning the full 120s cap per agent.
+                            // v1.7.4: stream-empty (13 Des: DevOps+Muse,
+                            // 45s, maxReplyLen=0, not quota/login). The
+                            // capture window is longer (70s) and then
+                            // re-polled ONCE for +65s WITHOUT resending
+                            // the prompt (it is already in the DOM, a
+                            // resend would duplicate it). Only after
+                            // that second empty window do we fail
+                            // honestly, with retry telemetry.
                             if (reply.isBlank() && !streaming &&
-                                System.currentTimeMillis() - streamStarted > 45_000L
+                                System.currentTimeMillis() - streamStarted > 70_000L
                             ) {
-                                return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream-empty) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$streaming]")
+                                if (!streamEmptyRetried) {
+                                    streamEmptyRetried = true
+                                    streamDeadline = maxOf(
+                                        streamDeadline,
+                                        streamStarted + 135_000L,
+                                    )
+                                } else if (System.currentTimeMillis() - streamStarted > 135_000L) {
+                                    return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream-empty) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$streaming retryTanpaPromptDobbel=1]")
+                                }
                             }
                             lastStreaming = streaming
                             streamMaxReplyLen = maxOf(streamMaxReplyLen, reply.length)
@@ -513,7 +526,7 @@ class WebViewAgentAdapter(
               }
             }
             var stopBtn = document.querySelector(
-              'button[aria-label*="Stop" i], button[data-testid*="stop" i], [class*="streaming" i]'
+              'button[aria-label*="Stop" i], button[aria-label*="Berhenti" i], button[data-testid*="stop" i], [data-testid*="stop" i], [class*="streaming" i], [class*="thinking" i], [aria-label*="generating" i]'
             );
             return JSON.stringify({
               url: href,

@@ -469,8 +469,9 @@ class OfficeViewModel @Inject constructor(
             _state.value = _state.value.copy(replyToId = null, error = infoError)
             // @mention dispatch (v1.2 item 5): only the mentioned agents.
             val isAllMention = resolution.targets.any { it.kind == MentionKind.ALL }
-            val agentTargets = recipientAgentIds
+            val mentionedAgents = recipientAgentIds
                 .mapNotNull { id -> _state.value.agents.firstOrNull { it.id == id } }
+            val eligibleAgents = mentionedAgents
                 .filter { agent ->
                     // v1.7.2: free CUSTOM agents are reserved as quota
                     // fallback; @all does not spend them up front.
@@ -482,22 +483,48 @@ class OfficeViewModel @Inject constructor(
                                 // instantly with a visible warning.
                                 agent.webSessionStatus == WebSessionStatus.NEEDS_LOGIN)))
                 }
-                .take(10) // same cap as Broadcast (docs/03 §1)
+            // v1.7.4: cap is the 20 agent slots, never a silent cut.
+            // Anyone over the cap or not ready is named in a system
+            // message and counted in the banner denominator (= mentions).
+            val agentTargets = eligibleAgents.take(20)
+            val skippedOverCap = eligibleAgents.drop(20)
+            val notReady = mentionedAgents.filter { m ->
+                eligibleAgents.none { it.id == m.id } &&
+                    !(isAllMention && isFreeFallbackAgent(m))
+            }
+            if (skippedOverCap.isNotEmpty() || notReady.isNotEmpty()) {
+                postSystemMessage(
+                    channelId,
+                    buildString {
+                        append("Dispatch v1.7.4: ${agentTargets.size}/${mentionedAgents.size} agen mention didispatch. ")
+                        if (skippedOverCap.isNotEmpty()) {
+                            append("Dilewati (batas 20): " +
+                                skippedOverCap.joinToString(", ") { "@" + it.name } + ". ")
+                        }
+                        if (notReady.isNotEmpty()) {
+                            append("Tidak didispatch (belum siap: tanpa API key / sesi belum login): " +
+                                notReady.joinToString(", ") { "@" + it.name } + ".")
+                        }
+                    },
+                )
+            }
             for (agent in agentTargets) {
                 workingTracker.markWaiting(agent.id)
             }
             refreshWaitingNames()
             // Parallel bounded dispatch (max 3), retry/backoff, quota
             // fallback, and mention delegation with hop/visited guards.
-            val visited = agentTargets.map { it.id }.toMutableSet()
             dispatchAgentsParallel(
                 channelId = channelId,
                 prompt = trimmed,
                 targets = agentTargets,
                 hop = 0,
-                visited = visited,
+                batchIds = agentTargets.map { it.id }.toSet(),
+                delegatedExecuted = mutableSetOf(),
                 allowFallback = true,
-                delegationBudget = java.util.concurrent.atomic.AtomicInteger(4),
+                delegationBudget = java.util.concurrent.atomic.AtomicInteger(6),
+                bannerDenominator = mentionedAgents.size,
+                skippedNames = (skippedOverCap + notReady).map { it.name },
             )
             refreshWaitingNames()
 
@@ -537,10 +564,13 @@ class OfficeViewModel @Inject constructor(
         prompt: String,
         targets: List<Agent>,
         hop: Int,
-        visited: MutableSet<String>,
+        batchIds: Set<String>,
+        delegatedExecuted: MutableSet<String>,
         allowFallback: Boolean,
         delegationBudget: java.util.concurrent.atomic.AtomicInteger =
-            java.util.concurrent.atomic.AtomicInteger(4),
+            java.util.concurrent.atomic.AtomicInteger(6),
+        bannerDenominator: Int = targets.size,
+        skippedNames: List<String> = emptyList(),
     ) {
         // v1.7.2 partial @all: consume outcomes as each agent finishes
         // (concurrency still bounded: API semaphore 2 + WebView 1 = max
@@ -568,29 +598,31 @@ class OfficeViewModel @Inject constructor(
                 if (allowFallback && outcome is AgentDispatch.Result.Failed &&
                     (outcome.error.contains("429") || outcome.error.contains("503") ||
                         outcome.error.contains("RESOURCE_EXHAUSTED") ||
-                        outcome.error.contains("empty_reply"))
+                        outcome.error.contains("empty_reply") ||
+                        outcome.error.contains("reasoning_leak"))
                 ) {
                     scheduleQuotaRetry(channelId, prompt, agent, outcome.error)
                     // Fallback: ONLY the failed agent is diverted, to a
                     // ready free CUSTOM agent first; honest status when
                     // none is ready (e.g. key not filled yet).
                     val fallback = _state.value.agents.firstOrNull { candidate ->
-                        candidate.id !in visited && isFreeFallbackAgent(candidate) && candidate.hasApiKey
+                        candidate.id !in batchIds && candidate.id !in delegatedExecuted &&
+                            isFreeFallbackAgent(candidate) && candidate.hasApiKey
                     } ?: _state.value.agents.firstOrNull { candidate ->
-                        candidate.id !in visited &&
+                        candidate.id !in batchIds && candidate.id !in delegatedExecuted &&
                             (candidate.hasApiKey ||
                                 (candidate.provider.isWebBased &&
                                     candidate.webSessionStatus == WebSessionStatus.LOGGED_IN))
                     }
                     if (fallback != null) {
-                        visited += fallback.id
+                        delegatedExecuted += fallback.id
                         workingTracker.markWaiting(fallback.id)
                         refreshWaitingNames()
                         fallbackJobs += async {
                             val fbOutcome = apiSemaphore.withPermit {
                                 dispatchOneWithRetry(
                                     channelId,
-                                    prompt + "\n\n[Fallback kuota v1.7.3: agen ${agent.name} gagal 429/503/kosong, tolong ambil alih tugas ini.]",
+                                    prompt + "\n\n[Fallback kuota v1.7.4: agen ${agent.name} gagal 429/503/kosong, tolong ambil alih tugas ini.]",
                                     fallback,
                                 )
                             }
@@ -618,24 +650,52 @@ class OfficeViewModel @Inject constructor(
             }
             outcomes += fallbackJobs.awaitAll()
         }
-        if (targets.size > 1) {
-            val ok = outcomes.count { it.second is AgentDispatch.Result.Delivered }
+        if (bannerDenominator > 1) {
+            val targetIds = targets.map { it.id }.toSet()
+            val initial = outcomes.filter { it.first.id in targetIds }
+            val fallbackOutcomes = outcomes.filter { it.first.id !in targetIds }
+            val clean = initial.count {
+                (it.second as? AgentDispatch.Result.Delivered)?.warning == null &&
+                    it.second is AgentDispatch.Result.Delivered
+            }
+            val warned = initial.count {
+                (it.second as? AgentDispatch.Result.Delivered)?.warning != null
+            }
+            val failed = initial.size - clean - warned
+            val fbOk = fallbackOutcomes.count { it.second is AgentDispatch.Result.Delivered }
             postSystemMessage(
                 channelId,
-                "Hasil @all parsial v1.7.3: $ok/${outcomes.size} agen berhasil, " +
-                    "${outcomes.size - ok} gagal/dilewati (detail per agen di atas).",
+                buildString {
+                    append("Hasil dispatch v1.7.4: $clean/$bannerDenominator agen mention berhasil bersih")
+                    if (warned > 0) append(", $warned berhasil dengan catatan")
+                    append(", $failed gagal")
+                    if (skippedNames.isNotEmpty()) {
+                        append(", ${skippedNames.size} dilewati (" +
+                            skippedNames.joinToString(", ") { "@" + it } + ")")
+                    }
+                    if (fallbackOutcomes.isNotEmpty()) {
+                        append(", fallback $fbOk/${fallbackOutcomes.size} berhasil")
+                    }
+                    append(" (detail per agen di atas).")
+                },
             )
         }
-        // v1.7.1 explicit delegation ONLY: [[DELEGASI: @NamaAgen | instruksi]]
-        // A passive @mention in discussion never triggers work. Turn
-        // budget: max 4 delegation calls per user message, hop <= 2,
-        // visited set anti-loop (all retained).
+        // v1.7.4 explicit delegation ONLY: [[DELEGASI: @NamaAgen | instruksi]]
+        // Carbon consultation: wave coalescing. Delegation to an agent
+        // that already ran in the initial batch is LEGAL and executes
+        // exactly once as delegatee (the old visited=all-batch set
+        // silently swallowed every such delegation). All delegations
+        // to the same target in one wave merge into one run; each
+        // agent runs at most once as delegatee per user message;
+        // self-delegation is rejected; hop <= 2; global budget 6.
         if (hop < 2) {
             val pattern = Regex(
                 "\\[\\[DELEGASI:\\s*@([^\\]|]+?)\\s*\\|\\s*([^\\]]+)\\]\\]",
                 RegexOption.IGNORE_CASE,
             )
-            val delegated = mutableListOf<Pair<Agent, String>>()
+            data class Pending(val from: Agent, val target: Agent, val instruction: String)
+            val pending = mutableListOf<Pending>()
+            val dropped = mutableListOf<String>()
             for ((agent, outcome) in outcomes) {
                 if (outcome !is AgentDispatch.Result.Delivered) continue
                 val reply = outcome.text.orEmpty()
@@ -645,26 +705,56 @@ class OfficeViewModel @Inject constructor(
                     val candidate = _state.value.agents.firstOrNull {
                         it.name.equals(name, ignoreCase = true)
                     } ?: continue
-                    if (candidate.id == agent.id || candidate.id in visited) continue
-                    if (delegationBudget.getAndDecrement() <= 0) break
-                    visited += candidate.id
-                    delegated += candidate to instruction
+                    when {
+                        candidate.id == agent.id ->
+                            dropped += "@${candidate.name} (delegasi ke diri sendiri)"
+                        candidate.id in delegatedExecuted ->
+                            dropped += "@${candidate.name} (sudah jalan sebagai penerima delegasi)"
+                        else -> pending += Pending(agent, candidate, instruction)
+                    }
                 }
             }
-            for ((candidate, instruction) in delegated) {
+            val groups = pending.groupBy { it.target.id }.values.toList()
+            for (group in groups) {
+                val candidate = group.first().target
+                if (delegationBudget.getAndDecrement() <= 0) {
+                    dropped += "@${candidate.name} (budget delegasi habis)"
+                    continue
+                }
+                delegatedExecuted += candidate.id
+                val unique = group.distinctBy { it.instruction.lowercase() }
+                val merged = unique.joinToString("\n") {
+                    "- [Dari @${it.from.name}]: ${it.instruction}"
+                }
+                postSystemMessage(
+                    channelId,
+                    "Delegasi dieksekusi v1.7.4 (hop ${hop + 1}): @${candidate.name} " +
+                        "dari " + group.map { "@" + it.from.name }.distinct().joinToString(", ") +
+                        " — ${unique.size} instruksi digabung jadi 1 eksekusi.",
+                )
                 workingTracker.markWaiting(candidate.id)
                 refreshWaitingNames()
                 dispatchAgentsParallel(
                     channelId = channelId,
-                    prompt = "Delegasi eksplisit untukmu: $instruction\n\nTolong kerjakan sesuai peranmu.",
+                    prompt = "Delegasi eksplisit untukmu:\n$merged\n\n" +
+                        "Tolong kerjakan sesuai peranmu, jawab substantif dan singkat.",
                     targets = listOf(candidate),
                     hop = hop + 1,
-                    visited = visited,
+                    batchIds = batchIds,
+                    delegatedExecuted = delegatedExecuted,
                     allowFallback = false,
                     delegationBudget = delegationBudget,
+                    bannerDenominator = 1,
                 )
                 workingTracker.clearWaiting(candidate.id)
                 refreshWaitingNames()
+            }
+            if (dropped.isNotEmpty()) {
+                postSystemMessage(
+                    channelId,
+                    "Delegasi tidak dieksekusi v1.7.4: " +
+                        dropped.distinct().joinToString(", ") + ".",
+                )
             }
         }
     }
