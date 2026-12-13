@@ -51,7 +51,7 @@ class GeminiAdapter(
         /** Retry-After header (seconds) or Gemini body retryDelay ("30s"). Null if absent. */
         fun parseRetryAfterMillis(header: String?, body: String): Long? {
             header?.trim()?.toLongOrNull()?.let { return it * 1000L }
-            val m = Regex("\"retryDelay\"\s*:\s*\"(\d+(?:\.\d+)?)s\"").find(body)
+            val m = Regex("\"retryDelay\"\\s*:\\s*\"([0-9]+(?:\\.[0-9]+)?)s\"").find(body)
             return m?.groupValues?.get(1)?.toDoubleOrNull()?.let { (it * 1000).toLong() }
         }
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
