@@ -1312,7 +1312,7 @@ class OfficeViewModel @Inject constructor(
                 doneWhen = m.groupValues[4].trim(),
             )
         }.filter { it.task.isNotBlank() }
-            .sortedBy { it.n }.take(8)
+            .sortedBy { it.n }.take(8).toList()
     }
 
     private data class RelayDecision(val kind: String, val note: String)
