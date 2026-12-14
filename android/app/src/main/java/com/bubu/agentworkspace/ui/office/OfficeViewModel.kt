@@ -300,6 +300,16 @@ class OfficeViewModel @Inject constructor(
             }
             while (true) {
                 delay(30_000L)
+                // Watchdog expired: sapu berkala, bukan hanya init,
+                // supaya tiket CLAIMED/IN_PROGRESS lama tidak
+                // menggantung diam (relay aktif tidak disentuh).
+                val sweptLoop = runCatching { sweepExpiredTickets() }.getOrDefault(0)
+                if (sweptLoop > 0) {
+                    _state.value = _state.value.copy(
+                        notice = "Tiket expired otomatis BLOCKED: $sweptLoop tiket " +
+                            "(>6 menit tanpa hasil; sesi/API utuh).",
+                    )
+                }
                 val expired = workingTracker.pruneStaleWaiting()
                 if (expired.isNotEmpty()) {
                     val names = expired.map { id ->
