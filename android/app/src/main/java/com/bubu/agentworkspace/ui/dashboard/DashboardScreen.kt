@@ -85,6 +85,7 @@ fun DashboardScreen(
     val smartPickId by viewModel.smartPickId.collectAsState()
     val pendingCount by viewModel.pendingCount.collectAsState()
     val message by viewModel.message.collectAsState()
+    val pingMessage by viewModel.pingMessage.collectAsState()
     val webLoginTarget by viewModel.webLoginTarget.collectAsState()
     // Quota reset countdown (v1.2 item 6): ticks once a minute so the
     // "resets in …" text stays live; "—" when no reset is set.
@@ -255,6 +256,16 @@ fun DashboardScreen(
     }
     }
 
+    pingMessage?.let { pingText ->
+        AlertDialog(
+            onDismissRequest = { viewModel.clearPingMessage() },
+            title = { Text("Ping") },
+            text = { Text(pingText) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.clearPingMessage() }) { Text("OK") }
+            },
+        )
+    }
     if (showAdd) {
         AgentFormDialog(
             isIndonesian = isIndonesian,

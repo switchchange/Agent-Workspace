@@ -61,6 +61,13 @@ class WebViewAgentAdapter(
         // v1.7.2 telemetry + adaptive timeout per agent, from the last
         // successful turn latency / ack latency of THAT agent.
         private val lastSuccessMillis = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        // v1.7.6 freshness: hashes of replies already accepted for
+        // this agent in this app session; an identical text can
+        // never be accepted again as a fresh reply.
+        private val acceptedReplyHashes =
+            java.util.concurrent.ConcurrentHashMap<String, MutableSet<Int>>()
+        private const val MIN_FRESH_REPLY_CHARS = 160
+        private const val MIN_ACK_REPLY_CHARS = 20
         private val lastAckMillis = java.util.concurrent.ConcurrentHashMap<String, Long>()
     }
 
@@ -85,8 +92,65 @@ class WebViewAgentAdapter(
         sessionManager.setPaused(agentId, false)
     }
 
-    override suspend fun ping(): Boolean =
-        sessionManager.checkSessionHealth(agentId, chatUrl)
+    @Volatile private var lastPingError: String? = null
+    override suspend fun pingErrorDetail(): String? = lastPingError
+
+    /**
+     * v1.7.6 ping: real read-only pre-flight on the isolated
+     * WebView (composer/auth/streaming), never sends a chat,
+     * never wipes session. If the agent mutex is busy, report
+     * "sibuk" immediately instead of queueing silently.
+     */
+    override suspend fun ping(): Boolean {
+        if (!sessionManager.checkSessionHealth(agentId, chatUrl)) {
+            lastPingError = "sesi web belum login / berakhir / dijeda"
+            return false
+        }
+        val mutex = sessionManager.mutexForAgent(agentId)
+        if (!mutex.tryLock()) {
+            lastPingError = "sibuk: agen sedang bekerja, ping tidak antre"
+            return false
+        }
+        return try {
+            val ok = withTimeoutOrNull(25_000L) {
+                sessionManager.withHeadlessWebView(agentId) { webView ->
+                    ensureChatPageLoaded(webView, chatUrl)
+                    var state = evalJson(webView, buildInspectJs("PING"))
+                    var waited = 0L
+                    while (!state.optBoolean("hasComposer", false) &&
+                        !state.optBoolean("isAuthWall", false) && waited < 8_000L
+                    ) {
+                        delay(700L); waited += 700L
+                        state = evalJson(webView, buildInspectJs("PING"))
+                    }
+                    when {
+                        state.optBoolean("isAuthWall", false) -> {
+                            sessionManager.markNeedsLogin(agentId)
+                            lastPingError = "needs_login: dinding login terdeteksi — tekan Buka Sesi Agen"
+                            false
+                        }
+                        state.optBoolean("hasComposer", false) -> {
+                            lastPingError = null
+                            true
+                        }
+                        else -> {
+                            lastPingError = "composer tidak ditemukan (url=${state.optString("url", "?")}) — Buka Sesi Agen untuk cek manual"
+                            false
+                        }
+                    }
+                }
+            }
+            if (ok == null) {
+                lastPingError = "WebView tidak merespons dalam 25 detik"
+                false
+            } else ok
+        } catch (e: Exception) {
+            lastPingError = "ping gagal: ${e.javaClass.simpleName}"
+            false
+        } finally {
+            mutex.unlock()
+        }
+    }
 
     override suspend fun sendMessage(text: String): AdapterResult {
         val started = System.currentTimeMillis()
@@ -116,8 +180,11 @@ class WebViewAgentAdapter(
         }
 
         val marker = "AW-" + java.util.UUID.randomUUID().toString().take(8).uppercase()
-        // Anchor only: do NOT instruct the model to repeat the marker.
-        val fullPrompt = buildEffectivePrompt(text) + "\n\n[Ref: $marker]"
+        // v1.7.6 freshness contract (Carbon): marker is the DOM
+        // anchor AND the model must start its reply with the ACK
+        // token, proving the reply belongs to THIS request.
+        val fullPrompt = buildEffectivePrompt(text) +
+            "\n\n[REQ:$marker] Wajib awali baris pertama jawaban persis dengan: [ACK:$marker]"
         if (fullPrompt.isBlank()) {
             return AdapterResult(ok = false, error = "empty_prompt")
         }
@@ -208,6 +275,13 @@ class WebViewAgentAdapter(
                     //    total, only if the AW bubble never reached DOM.
                     // v1.7.5 baseline for lastText/body fallback.
                     val baselineLastText = state.optString("lastText", "")
+                    val baselineHashes = mutableSetOf<Int>()
+                    state.optJSONArray("nodeHashes")?.let { arr ->
+                        for (i in 0 until arr.length()) baselineHashes.add(arr.optInt(i))
+                    }
+                    val acceptedHashes = acceptedReplyHashes.getOrPut(agentId) {
+                        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
+                    }
                     val baselineBodyLen = state.optInt("bodyTextLen", 0)
                     // Pre-flight auth (read-only): login CTA / captcha
                     // with no composer = needs_login, fail fast, no wipe.
@@ -305,15 +379,35 @@ class WebViewAgentAdapter(
                                 sessionManager.markNeedsLogin(agentId)
                                 return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
                             }
-                            var reply = cleanReply(poll.optString("replyText", ""), marker)
-                            // v1.7.5 fallback: lastText changed from the
-                            // pre-send baseline and is not our prompt.
+                            val rawReply = poll.optString("replyText", "")
+                            val replySource = poll.optString("replySource", "none")
+                            val hasAck = rawReply.contains("[ACK:$marker]")
+                            var reply = cleanReply(rawReply, marker)
+                            // v1.7.6: lastText fallback is ONLY trusted
+                            // with this request's ACK token; a changed
+                            // lastText alone can be a virtualized-DOM
+                            // remount of an old bubble (QA-Tester bug).
                             if (reply.isBlank()) {
                                 val lt = poll.optString("lastText", "").trim()
-                                if (lt.length > 20 && lt != baselineLastText.trim() &&
-                                    !lt.contains(marker)
-                                ) reply = cleanReply(lt, marker)
+                                if (lt.contains("[ACK:$marker]")) {
+                                    reply = cleanReply(lt, marker)
+                                }
                             }
+                            // Freshness guard: identical to baseline /
+                            // previously accepted, or too short without
+                            // ACK, is stale — keep polling, never accept.
+                            val replyHash = reply.lowercase()
+                                .replace(Regex("\\s+"), " ").trim().hashCode()
+                            val staleCandidate = reply.isNotBlank() && !hasAck && (
+                                reply == baselineLastText.trim() ||
+                                    replyHash in baselineHashes ||
+                                    replyHash in acceptedHashes ||
+                                    reply.length < MIN_FRESH_REPLY_CHARS ||
+                                    replySource == "sibling" ||
+                                    replySource == "container"
+                                )
+                            if (staleCandidate) reply = ""
+                            if (hasAck && reply.length < MIN_ACK_REPLY_CHARS) reply = ""
                             val streaming = poll.optBoolean("streaming", false)
                             val bodyDelta = poll.optInt("bodyTextLen", 0) - baselineBodyLen
                             val progressLen = maxOf(reply.length, bodyDelta)
@@ -366,6 +460,9 @@ class WebViewAgentAdapter(
                                 if ((!streaming && stableFor >= STABLE_MILLIS) || stableFor >= 10_000L) {
                                     val elapsed = System.currentTimeMillis() - startedMillis
                                     lastSuccessMillis[agentId] = elapsed
+                                    acceptedHashes.add(
+                                        reply.lowercase().replace(Regex("\\s+"), " ").trim().hashCode()
+                                    )
                                     return@withHeadlessWebView AdapterResult(
                                         ok = true,
                                         replyText = reply,
@@ -382,7 +479,7 @@ class WebViewAgentAdapter(
                         }
                         // Stream cap hit. Prompt is already in DOM, so a
                         // resend would duplicate it: fail closed instead.
-                        return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming]")
+                        return@withHeadlessWebView fail(startedMillis, "stale_reply: balasan segar tidak terbukti (ACK/hash/panjang gagal) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming]")
                     }
                     @Suppress("UNREACHABLE_CODE")
                     fail(startedMillis, "timeout")
@@ -426,7 +523,8 @@ class WebViewAgentAdapter(
     }
 
     private fun cleanReply(raw: String, marker: String): String =
-        raw.replace("[Ref: $marker]", "").replace(marker, "").trim()
+        raw.replace("[ACK:$marker]", "").replace("[REQ:$marker]", "")
+            .replace("[Ref: $marker]", "").replace(marker, "").trim()
 
     private fun pageClient(onFinished: (() -> Unit)? = null): WebViewClient =
         object : WebViewClient() {
@@ -574,6 +672,27 @@ class WebViewAgentAdapter(
               return 0;
             });
             var nodes = nodeSet;
+            // v1.7.6: scroll chat to bottom so the virtualized
+            // list mounts the newest turn before we inspect.
+            try {
+              window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
+              var scrollers = document.querySelectorAll('main, [class*="scroll" i]');
+              for (var sci = 0; sci < scrollers.length; sci++) {
+                scrollers[sci].scrollTop = scrollers[sci].scrollHeight;
+              }
+            } catch (e) {}
+            function textHash(t) {
+              var n = (t || '').toLowerCase().replace(/\s+/g, ' ').trim();
+              var h = 0;
+              for (var hi = 0; hi < n.length; hi++) {
+                h = ((h << 5) - h + n.charCodeAt(hi)) | 0;
+              }
+              return h;
+            }
+            var nodeHashes = [];
+            for (var nhi = 0; nhi < nodes.length; nhi++) {
+              nodeHashes.push(textHash(nodes[nhi].innerText || nodes[nhi].textContent || ''));
+            }
             var lastText = '';
             if (nodes.length > 0) {
               var lastNode = nodes[nodes.length - 1];
@@ -621,6 +740,7 @@ class WebViewAgentAdapter(
               }
             }
             var replyText = '';
+            var replySource = 'none';
             if (anchor) {
               for (var j = 0; j < nodes.length; j++) {
                 var node = nodes[j];
@@ -633,7 +753,7 @@ class WebViewAgentAdapter(
                   if (mi >= 0) {
                     var after = ct.substring(mi + marker.length)
                       .replace(/^[^A-Za-z0-9]+/, '').trim();
-                    if (after.length > 20 && after.length < 20000) replyText = after;
+                    if (after.length > 20 && after.length < 20000) { replyText = after; replySource = 'container'; }
                   }
                   continue;
                 }
@@ -643,8 +763,8 @@ class WebViewAgentAdapter(
                   // Skip a node that is just our own prompt echoed back.
                   // Keep the LAST assistant node after the anchor:
                   // streaming appends to / replaces it as it grows.
-                  if (t && t.indexOf(marker) < 0) { replyText = t; }
-                  else if (t && t.length > marker.length + 20) { replyText = t; }
+                  if (t && t.indexOf(marker) < 0) { replyText = t; replySource = 'anchor'; }
+                  else if (t && t.length > marker.length + 20) { replyText = t; replySource = 'anchor'; }
                 }
               }
             }
@@ -663,7 +783,7 @@ class WebViewAgentAdapter(
                 }
                 sibText = sibText.trim();
                 if (sibText.length > 20 && sibText.indexOf(marker) < 0 &&
-                    sibText.length < 20000) replyText = sibText;
+                    sibText.length < 20000) { replyText = sibText; replySource = 'sibling'; }
                 climb = climb.parentElement;
               }
             }
@@ -692,7 +812,7 @@ class WebViewAgentAdapter(
               hasLoginCta: !!document.querySelector('a[href*="/login" i], button[data-testid*="login" i]'),
               hasCaptcha: !!document.querySelector('iframe[src*="captcha" i], [class*="captcha" i], [class*="turnstile" i]'),
               visibility: document.visibilityState || '', innerWidth: window.innerWidth || 0,
-              replyText: replyText,
+              replyText: replyText, replySource: replySource, nodeHashes: nodeHashes,
               streaming: !!stopBtn
             });
           } catch (e) {

@@ -77,6 +77,13 @@ class DashboardViewModel @Inject constructor(
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
+    // v1.7.6: ping result in its own dialog state so it is visible
+    // even when the dashboard is scrolled to a bottom agent card
+    // (the old top-of-list message was invisible there).
+    private val _pingMessage = MutableStateFlow<String?>(null)
+    val pingMessage: StateFlow<String?> = _pingMessage.asStateFlow()
+    fun clearPingMessage() { _pingMessage.value = null }
+    private val pingInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private val _webLoginTarget = MutableStateFlow<Agent?>(null)
     val webLoginTarget: StateFlow<Agent?> = _webLoginTarget.asStateFlow()
@@ -349,33 +356,48 @@ class DashboardViewModel @Inject constructor(
 
     /** Lightweight API key / WebView session liveness check without consuming chat tokens. */
     fun pingAgent(agent: Agent) {
+        if (!pingInFlight.add(agent.id)) {
+            _pingMessage.value = AppLanguage.t(
+                "Ping ${agent.name} masih berjalan…",
+                "Ping ${agent.name} is still running…",
+            )
+            return
+        }
+        _pingMessage.value = AppLanguage.t(
+            "Mengecek koneksi ${agent.name} (${agent.provider})…",
+            "Checking connection ${agent.name} (${agent.provider})…",
+        )
         viewModelScope.launch {
+          try {
             val adapter = adapterFactory.ensureAdapter(agent.id)
             if (adapter == null) {
-                _message.value = if (agent.provider.isWebBased) {
+                _pingMessage.value = if (agent.provider.isWebBased) {
                     AppLanguage.t("${agent.name}: belum login sesi web — tap Login Web", "${agent.name}: web session not logged in — tap Web Login")
                 } else {
                     AppLanguage.t("${agent.name}: belum ada API key — tap Edit untuk mengisi", "${agent.name}: no API key yet — tap Edit to add one")
                 }
                 return@launch
             }
-            _message.value = AppLanguage.t("Mengecek koneksi ${agent.name} (${agent.provider})…", "Checking connection ${agent.name} (${agent.provider})…")
+            _pingMessage.value = AppLanguage.t("Mengecek koneksi ${agent.name} (${agent.provider})…", "Checking connection ${agent.name} (${agent.provider})…")
             val ok = adapter.ping()
             val now = System.currentTimeMillis()
             if (ok) {
                 agentDao.updateLastSeen(agent.id, now)
                 agentDao.updateStatus(agent.id, AgentStatus.IDLE.name)
                 recordAudit(agent.id, agent.name, "agent.ping_ok", "Ping koneksi ${agent.name} sukses")
-                _message.value = if (agent.provider.isWebBased) {
-                    AppLanguage.t("✅ ${agent.name} (Muse Web) sesi aktif & terisolasi", "✅ ${agent.name} (Muse Web) isolated session active")
+                _pingMessage.value = if (agent.provider.isWebBased) {
+                    AppLanguage.t("✅ ${agent.name} (Muse Web) sesi aktif, composer siap", "✅ ${agent.name} (Muse Web) session active, composer ready")
                 } else {
                     "✅ ${agent.name} (${agent.provider}) online & API key valid"
                 }
             } else {
                 val detail = adapter.pingErrorDetail()
-                agentDao.updateStatus(agent.id, AgentStatus.ERROR.name)
+                val busy = detail?.startsWith("sibuk") == true
+                if (!busy) agentDao.updateStatus(agent.id, AgentStatus.ERROR.name)
                 recordAudit(agent.id, agent.name, "agent.ping_failed", "Ping koneksi ${agent.name} gagal${detail?.let { ": $it" } ?: ""}")
-                _message.value = if (agent.provider.isWebBased) {
+                _pingMessage.value = if (detail != null) {
+                    "⚠️ ${agent.name}: $detail"
+                } else if (agent.provider.isWebBased) {
                     AppLanguage.t("⚠️ ${agent.name}: sesi web belum login / berakhir / dijeda", "⚠️ ${agent.name}: web session not logged in, expired, or paused")
                 } else if (detail != null) {
                     "❌ ${agent.name}: $detail"
@@ -383,6 +405,9 @@ class DashboardViewModel @Inject constructor(
                     "❌ ${agent.name}: koneksi gagal atau API key ditolak"
                 }
             }
+          } finally {
+            pingInFlight.remove(agent.id)
+          }
         }
     }
 
