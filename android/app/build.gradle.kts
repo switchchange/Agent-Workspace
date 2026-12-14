@@ -16,7 +16,7 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 24 // v1.7.7 relay mandor autopilot (14 Des 2026)
+        versionCode = 25 // v1.7.7 relay mandor autopilot fix putusan+sweep (14 Des 2026)
         versionName = "1.7.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
