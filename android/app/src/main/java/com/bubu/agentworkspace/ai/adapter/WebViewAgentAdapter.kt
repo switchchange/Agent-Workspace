@@ -396,16 +396,22 @@ class WebViewAgentAdapter(
                             // Freshness guard: identical to baseline /
                             // previously accepted, or too short without
                             // ACK, is stale — keep polling, never accept.
-                            val replyHash = reply.lowercase()
-                                .replace(Regex("\\s+"), " ").trim().hashCode()
+                            val replyHash = if (poll.has("replyHash")) poll.optInt("replyHash")
+                                else reply.lowercase()
+                                    .replace(Regex("\\s+"), " ").trim().hashCode()
                             val staleCandidate = reply.isNotBlank() && !hasAck && (
                                 reply == baselineLastText.trim() ||
                                     replyHash in baselineHashes ||
                                     replyHash in acceptedHashes ||
-                                    reply.length < MIN_FRESH_REPLY_CHARS ||
-                                    replySource == "sibling" ||
-                                    replySource == "container"
+                                    reply.length < MIN_FRESH_REPLY_CHARS
                                 )
+                            // Sibling/container text after the newest
+                            // user anchor is structurally fresh; it is
+                            // accepted without ACK only when its hash
+                            // is new (not baseline/accepted) and it is
+                            // substantive. Rejecting it outright made
+                            // every reply stale when the model skipped
+                            // the ACK token (observed 0/4).
                             if (staleCandidate) reply = ""
                             if (hasAck && reply.length < MIN_ACK_REPLY_CHARS) reply = ""
                             val streaming = poll.optBoolean("streaming", false)
@@ -787,6 +793,11 @@ class WebViewAgentAdapter(
                 climb = climb.parentElement;
               }
             }
+            var replyCleanForHash = replyText
+              .replace('[ACK:' + marker + ']', '')
+              .replace('[REQ:' + marker + ']', '')
+              .replace(marker, '');
+            var replyHash = textHash(replyCleanForHash);
             var stopBtn = null;
             var stopCands = document.querySelectorAll(
               'button[aria-label*="Stop" i], button[aria-label*="Berhenti" i], button[data-testid*="stop" i]');
@@ -812,7 +823,7 @@ class WebViewAgentAdapter(
               hasLoginCta: !!document.querySelector('a[href*="/login" i], button[data-testid*="login" i]'),
               hasCaptcha: !!document.querySelector('iframe[src*="captcha" i], [class*="captcha" i], [class*="turnstile" i]'),
               visibility: document.visibilityState || '', innerWidth: window.innerWidth || 0,
-              replyText: replyText, replySource: replySource, nodeHashes: nodeHashes,
+              replyText: replyText, replySource: replySource, nodeHashes: nodeHashes, replyHash: replyHash,
               streaming: !!stopBtn
             });
           } catch (e) {
