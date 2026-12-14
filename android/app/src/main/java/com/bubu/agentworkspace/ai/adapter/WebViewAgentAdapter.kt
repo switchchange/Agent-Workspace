@@ -66,7 +66,9 @@ class WebViewAgentAdapter(
         // never be accepted again as a fresh reply.
         private val acceptedReplyHashes =
             java.util.concurrent.ConcurrentHashMap<String, MutableSet<Int>>()
-        private const val MIN_FRESH_REPLY_CHARS = 160
+        // v1.7.6-fix: 80 (was 160) — a short mandor ticket list is
+        // substantive; the 44-char junk class is still rejected.
+        private const val MIN_FRESH_REPLY_CHARS = 80
         private const val MIN_ACK_REPLY_CHARS = 20
         private val lastAckMillis = java.util.concurrent.ConcurrentHashMap<String, Long>()
     }
@@ -174,8 +176,9 @@ class WebViewAgentAdapter(
         if (breakerMs > 0L) {
             return AdapterResult(
                 ok = false,
-                error = "circuit_breaker_open: agen dijeda ${(breakerMs + 59_999L) / 60_000L} menit " +
-                    "setelah 2 kegagalan beruntun — lewati dulu, atau Buka Sesi Agen",
+                error = "circuit_breaker_open: agen dijeda sisa ${breakerMs / 1000L} detik " +
+                    "setelah 2 kegagalan beruntun — tekan tombol Coba lagi sekarang " +
+                    "di banner Office, tunggu jeda habis, atau Buka Sesi Agen",
             )
         }
 
@@ -312,6 +315,7 @@ class WebViewAgentAdapter(
                         var ackMaxReplyLen = 0
                         var acked = false
                         var anchorSeen = false
+                        var anchorSeenSince = 0L
                         var anchorInComposer = false
                         var sendRetries = 0
                         while (System.currentTimeMillis() < ackDeadline) {
@@ -338,6 +342,19 @@ class WebViewAgentAdapter(
                             ) {
                                 sendRetries++
                                 evalJson(webView, buildSendOnlyJs())
+                            }
+                            if (anchorSeen && anchorSeenSince == 0L) {
+                                anchorSeenSince = System.currentTimeMillis()
+                            }
+                            // v1.7.6-fix: prompt bubble is in DOM but the
+                            // streaming indicator/reply is slow to render.
+                            // Do not burn the whole ack budget: move to
+                            // the stream re-poll phase (no prompt resend).
+                            if (anchorSeen && anchorSeenSince > 0L &&
+                                System.currentTimeMillis() - anchorSeenSince > 8_000L
+                            ) {
+                                acked = true
+                                break
                             }
                             ackMaxReplyLen = maxOf(ackMaxReplyLen, poll.optString("replyText", "").length)
                             if (anchorSeen &&
@@ -369,6 +386,9 @@ class WebViewAgentAdapter(
                         var streamPolls = 0
                         var streamMaxReplyLen = 0
                         var lastStreaming = false
+                        var lastReplySource = "none"
+                        var lastHasAck = false
+                        var lastStaleReason = "-"
                         var lastText = ""
                         var stableSince = 0L
                         while (System.currentTimeMillis() < streamDeadline) {
@@ -399,11 +419,21 @@ class WebViewAgentAdapter(
                             val replyHash = if (poll.has("replyHash")) poll.optInt("replyHash")
                                 else reply.lowercase()
                                     .replace(Regex("\\s+"), " ").trim().hashCode()
+                            // Carbon v1.7.6-fix: a reply structurally
+                            // AFTER the newest user anchor (anchor/
+                            // sibling/container source), hash-new and
+                            // stable, is fresh even when short and
+                            // ACK-less. Length guard stays strict
+                            // only for non-structural candidates.
+                            val structurallyFresh = replySource in
+                                setOf("anchor", "sibling", "container", "container-ack")
                             val staleCandidate = reply.isNotBlank() && !hasAck && (
                                 reply == baselineLastText.trim() ||
                                     replyHash in baselineHashes ||
                                     replyHash in acceptedHashes ||
-                                    reply.length < MIN_FRESH_REPLY_CHARS
+                                    reply.length < 40 ||
+                                    (!structurallyFresh &&
+                                        reply.length < MIN_FRESH_REPLY_CHARS)
                                 )
                             // Sibling/container text after the newest
                             // user anchor is structurally fresh; it is
@@ -412,6 +442,17 @@ class WebViewAgentAdapter(
                             // substantive. Rejecting it outright made
                             // every reply stale when the model skipped
                             // the ACK token (observed 0/4).
+                            lastReplySource = replySource
+                            lastHasAck = hasAck
+                            lastStaleReason = when {
+                                reply.isBlank() -> "kosong"
+                                hasAck -> "-"
+                                reply == baselineLastText.trim() -> "identik-baseline"
+                                replyHash in baselineHashes -> "hash-baseline"
+                                replyHash in acceptedHashes -> "hash-sudah-diterima"
+                                reply.length < MIN_FRESH_REPLY_CHARS -> "terlalu-pendek-tanpa-ack-sumber=$replySource"
+                                else -> "-"
+                            }
                             if (staleCandidate) reply = ""
                             if (hasAck && reply.length < MIN_ACK_REPLY_CHARS) reply = ""
                             val streaming = poll.optBoolean("streaming", false)
@@ -485,7 +526,7 @@ class WebViewAgentAdapter(
                         }
                         // Stream cap hit. Prompt is already in DOM, so a
                         // resend would duplicate it: fail closed instead.
-                        return@withHeadlessWebView fail(startedMillis, "stale_reply: balasan segar tidak terbukti (ACK/hash/panjang gagal) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming]")
+                        return@withHeadlessWebView fail(startedMillis, "stale_reply: balasan segar tidak terbukti (ACK/hash/panjang gagal) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming sumber=$lastReplySource ack=$lastHasAck alasan=$lastStaleReason kode=${if (lastReplySource == "none") "TIMEOUT_NO_BUBBLE_AFTER_ANCHOR" else "TIMEOUT_GUARD_UNVERIFIED"} promptDobel=0]")
                     }
                     @Suppress("UNREACHABLE_CODE")
                     fail(startedMillis, "timeout")
@@ -752,14 +793,24 @@ class WebViewAgentAdapter(
                 var node = nodes[j];
                 if (node === anchor || anchor.contains(node)) continue;
                 if (node.contains(anchor)) {
-                  // v1.7.5: container wrapping the whole conversation
-                  // was skipped total before; take text AFTER marker.
+                  // v1.7.6-fix: lastIndexOf(marker) landed INSIDE the
+                  // reply's [ACK:marker] token and cut the ACK off,
+                  // so a real fresh reply looked unverified. Prefer
+                  // the ACK token itself; fall back to text after
+                  // the FIRST marker (the user bubble).
                   var ct = (node.innerText || node.textContent || '');
-                  var mi = ct.lastIndexOf(marker);
-                  if (mi >= 0) {
-                    var after = ct.substring(mi + marker.length)
-                      .replace(/^[^A-Za-z0-9]+/, '').trim();
-                    if (after.length > 20 && after.length < 20000) { replyText = after; replySource = 'container'; }
+                  var ackTag = '[ACK:' + marker + ']';
+                  var ai = ct.lastIndexOf(ackTag);
+                  if (ai >= 0) {
+                    var ackAfter = ct.substring(ai).trim();
+                    if (ackAfter.length > 20 && ackAfter.length < 20000) { replyText = ackAfter; replySource = 'container-ack'; }
+                  } else {
+                    var mi = ct.indexOf(marker);
+                    if (mi >= 0) {
+                      var after = ct.substring(mi + marker.length)
+                        .replace(/^[^A-Za-z0-9]+/, '').trim();
+                      if (after.length > 20 && after.length < 20000 && !replyText) { replyText = after; replySource = 'container'; }
+                    }
                   }
                   continue;
                 }
@@ -788,7 +839,11 @@ class WebViewAgentAdapter(
                   sib = sib.nextElementSibling;
                 }
                 sibText = sibText.trim();
-                if (sibText.length > 20 && sibText.indexOf(marker) < 0 &&
+                // v1.7.6-fix: a fresh reply carries [ACK:marker], so
+                // rejecting any sibling containing the marker rejected
+                // exactly the verified replies (Planner timeout).
+                // Reject only our own prompt echo ([REQ:marker]).
+                if (sibText.length > 20 && sibText.indexOf('[REQ:' + marker + ']') < 0 &&
                     sibText.length < 20000) { replyText = sibText; replySource = 'sibling'; }
                 climb = climb.parentElement;
               }

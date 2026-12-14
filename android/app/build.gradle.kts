@@ -16,7 +16,7 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 21
+        versionCode = 22 // v1.7.6-fix pantauan mandor (14 Des 2026 sore)
         versionName = "1.7.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

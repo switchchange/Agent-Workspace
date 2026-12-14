@@ -216,19 +216,64 @@ fun OfficeScreen(
                     }
                 }
 
-                // Live "Waiting: [Agent]" status banner (audit v1.1 priority #6)
+                // v1.7.6-fix: waiting banner with per-agent duration,
+                // stale cleanup button, and circuit-breaker countdown
+                // with "Coba lagi sekarang" (mandor never blocked
+                // silently). Ticks once a second while visible.
+                var bannerNow by remember { mutableStateOf(System.currentTimeMillis()) }
+                val breakerActive = state.breakerUntil.filterValues { it > bannerNow }
+                if (state.waitingAgentNames.isNotEmpty() || breakerActive.isNotEmpty()) {
+                    LaunchedEffect(Unit) {
+                        while (true) {
+                            kotlinx.coroutines.delay(1_000L)
+                            bannerNow = System.currentTimeMillis()
+                        }
+                    }
+                }
                 if (state.waitingAgentNames.isNotEmpty()) {
                     Card(
                         colors = translucentCardColors(MaterialTheme.colorScheme.primaryContainer),
                         modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
                     ) {
                         Column(Modifier.padding(8.dp)) {
+                            val waitingLabel = state.waitingSince.entries.joinToString(", ") { (id, since) ->
+                                val name = state.agents.firstOrNull { it.id == id }?.name ?: id.take(8)
+                                val secs = ((bannerNow - since) / 1000L).coerceAtLeast(0L)
+                                "$name (${secs / 60}m ${secs % 60}s)"
+                            }.ifBlank { state.waitingAgentNames.joinToString(", ") }
                             Text(
-                                text = (if (isIndonesian) "Menunggu: " else "Waiting: ") + state.waitingAgentNames.joinToString(", "),
+                                text = (if (isIndonesian) "Menunggu: " else "Waiting: ") + waitingLabel,
                                 style = MaterialTheme.typography.labelMedium,
                             )
                             Spacer(Modifier.height(4.dp))
                             LinearProgressIndicator(Modifier.fillMaxWidth())
+                            TextButton(onClick = { viewModel.clearStaleWaiting() }) {
+                                Text(if (isIndonesian) "Bersihkan daftar Menunggu (stale)" else "Clear stale waiting list")
+                            }
+                        }
+                    }
+                }
+                breakerActive.forEach { (agentId, until) ->
+                    val agentName = state.agents.firstOrNull { it.id == agentId }?.name ?: agentId.take(8)
+                    val remainSecs = ((until - bannerNow) / 1000L).coerceAtLeast(0L)
+                    Card(
+                        colors = translucentCardColors(MaterialTheme.colorScheme.errorContainer),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "Circuit breaker: $agentName dijeda sisa " +
+                                    "${remainSecs / 60}m ${remainSecs % 60}s " +
+                                    "(2 kegagalan beruntun)",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(onClick = { viewModel.resetBreaker(agentId) }) {
+                                Text(if (isIndonesian) "Coba lagi sekarang" else "Retry now")
+                            }
                         }
                     }
                 }

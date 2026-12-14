@@ -317,9 +317,32 @@ fun TaskCard(
     Card(Modifier.fillMaxWidth(), colors = translucentCardColors()) {
         Column(Modifier.padding(10.dp)) {
             Text(ticket.title, style = MaterialTheme.typography.titleSmall)
-            Text(workflowLabelLocalized(from, ticket.isQueued, isIndonesian), style = MaterialTheme.typography.labelSmall)
+            Text(
+                "${from.name} · " + workflowLabelLocalized(from, ticket.isQueued, isIndonesian),
+                style = MaterialTheme.typography.labelSmall,
+            )
+            // v1.7.6-fix: claim/done/expired durations visible.
+            val nowMs = System.currentTimeMillis()
+            val ageSecs = ((nowMs - ticket.createdAtMillis) / 1000L).coerceAtLeast(0L)
+            val stateSecs = ((nowMs - ticket.updatedAtMillis) / 1000L).coerceAtLeast(0L)
+            val doneSecs = ticket.completedAtMillis?.let {
+                ((it - ticket.createdAtMillis) / 1000L).coerceAtLeast(0L)
+            }
+            Text(
+                buildString {
+                    append("Umur tiket ${ageSecs / 60}m ${ageSecs % 60}s")
+                    append(" · status ${from.name} sejak ${stateSecs / 60}m ${stateSecs % 60}s")
+                    if (doneSecs != null) append(" · done dalam ${doneSecs / 60}m ${doneSecs % 60}s")
+                    if (from == TicketState.BLOCKED) append(" · BLOCKED/kedaluwarsa, lihat riwayat")
+                    if (from != TicketState.DONE && from != TicketState.STAMPED &&
+                        from != TicketState.BLOCKED && ageSecs > 360L
+                    ) append(" · lewat batas 6 menit (kedaluwarsa)")
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
             if (ticket.description.isNotBlank()) {
-                Text(ticket.description.take(140), style = MaterialTheme.typography.bodySmall)
+                Text(ticket.description.take(500), style = MaterialTheme.typography.bodySmall)
             }
             if (ticket.isQueued) {
                 Text(
@@ -548,12 +571,12 @@ private fun workflowLabelLocalized(
     state.workflowLabel(isQueued)
 } else {
     when (state) {
-        TicketState.OPEN -> "Draf"
-        TicketState.CLAIMED -> "Diklaim"
-        TicketState.IN_PROGRESS -> if (isQueued) "Berjalan · Antrean" else "Berjalan"
-        TicketState.BLOCKED -> "Terhambat"
-        TicketState.REVIEW -> if (isQueued) "Menunggu Persetujuan · Antrean" else "Menunggu Persetujuan"
-        TicketState.DONE -> "Terposting"
-        TicketState.STAMPED -> "Berstempel"
+        TicketState.OPEN -> "Open (belum diklaim)"
+        TicketState.CLAIMED -> "Claimed (diklaim)"
+        TicketState.IN_PROGRESS -> if (isQueued) "In progress · Antrean" else "In progress (berjalan)"
+        TicketState.BLOCKED -> "Blocked (terhambat/kedaluwarsa)"
+        TicketState.REVIEW -> if (isQueued) "Review · Antrean" else "Review (hasil balik mandor)"
+        TicketState.DONE -> "Done (selesai)"
+        TicketState.STAMPED -> "Stamped (berstempel)"
     }
 }

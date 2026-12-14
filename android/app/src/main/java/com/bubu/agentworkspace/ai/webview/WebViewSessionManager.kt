@@ -66,7 +66,9 @@ class WebViewSessionManager @Inject constructor(
         const val MAX_LIVE_WEBVIEWS = 2 // v1.7.4 warm pool 2 (Carbon: aman RAM 4GB; semaphore WebView 2, fallback cookie-swap tetap serial)
         /** v1.7.1 circuit breaker: 2 consecutive failures -> 5 min pause. */
         const val BREAKER_FAILURES = 2
-        const val BREAKER_PAUSE_MILLIS = 5 * 60_000L
+        // v1.7.6-fix Carbon: short pause + manual retry button,
+        // mandor is never blocked a full 5 minutes silently.
+        const val BREAKER_PAUSE_MILLIS = 90_000L
         private const val COOKIE_VAULT_PREFIX = "webcookie_"
     }
 
@@ -97,6 +99,24 @@ class WebViewSessionManager @Inject constructor(
     // v1.7.1 circuit breaker state (in-memory; a fresh app start retries).
     private val consecutiveFailures = ConcurrentHashMap<String, Int>()
     private val breakerUntilMillis = ConcurrentHashMap<String, Long>()
+
+    // v1.7.6-fix: breaker state is observable so the Office banner
+    // can show the remaining pause and a "Coba lagi sekarang"
+    // button instead of the mandor being blocked silently.
+    private val _breakerUntil = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val breakerUntil: StateFlow<Map<String, Long>> = _breakerUntil.asStateFlow()
+
+    private fun publishBreaker() {
+        val now = System.currentTimeMillis()
+        _breakerUntil.value = breakerUntilMillis.filterValues { it > now }
+    }
+
+    /** Manual reset from the UI ("Coba lagi sekarang"). Session intact. */
+    fun resetBreaker(agentId: String) {
+        consecutiveFailures.remove(agentId)
+        breakerUntilMillis.remove(agentId)
+        publishBreaker()
+    }
 
     private val _sessions = MutableStateFlow<Map<String, WebAccountSession>>(emptyMap())
     val sessions: StateFlow<Map<String, WebAccountSession>> = _sessions.asStateFlow()
@@ -279,6 +299,7 @@ class WebViewSessionManager @Inject constructor(
         if (remaining <= 0L) {
             breakerUntilMillis.remove(agentId)
             consecutiveFailures.remove(agentId)
+            publishBreaker()
             return 0L
         }
         return remaining
@@ -287,6 +308,7 @@ class WebViewSessionManager @Inject constructor(
     fun recordWebSuccess(agentId: String) {
         consecutiveFailures.remove(agentId)
         breakerUntilMillis.remove(agentId)
+        publishBreaker()
     }
 
     /** Returns true when this failure opened the breaker. */
@@ -295,6 +317,7 @@ class WebViewSessionManager @Inject constructor(
         consecutiveFailures[agentId] = count
         if (count >= BREAKER_FAILURES) {
             breakerUntilMillis[agentId] = System.currentTimeMillis() + BREAKER_PAUSE_MILLIS
+            publishBreaker()
             return true
         }
         return false

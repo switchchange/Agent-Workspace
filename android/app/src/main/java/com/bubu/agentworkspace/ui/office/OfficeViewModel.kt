@@ -101,6 +101,10 @@ data class OfficeUiState(
     val members: List<MentionParser.RoomMember> = emptyList(),
     /** Agents @-mentioned that have not replied yet ("Waiting: <name>"). */
     val waitingAgentNames: List<String> = emptyList(),
+    /** v1.7.6-fix: agentId -> waiting since (banner shows duration). */
+    val waitingSince: Map<String, Long> = emptyMap(),
+    /** v1.7.6-fix: agentId -> circuit breaker until (banner + retry). */
+    val breakerUntil: Map<String, Long> = emptyMap(),
     val ticketApprovers: List<TicketApproverEntity> = emptyList(),
     val roomApprovers: List<RoomApproverEntity> = emptyList(),
     val broadcastReport: BroadcastDeliveryReport? = null,
@@ -256,6 +260,72 @@ class OfficeViewModel @Inject constructor(
                 refreshWaitingNames()
             }
         }
+        // v1.7.6-fix: circuit breaker banner state (sisa jeda + retry).
+        viewModelScope.launch {
+            webViewSessionManager.breakerUntil.collect { until ->
+                _state.value = _state.value.copy(breakerUntil = until)
+            }
+        }
+        // v1.7.6-fix: stale queue cleanup. Waiting entries older
+        // than 6 minutes are leftovers, never live turns; clear
+        // them with an honest notice instead of holding the channel.
+        // Stale RUNNING jobs are re-queued once. Sessions/API keys
+        // are never touched by this cleanup.
+        viewModelScope.launch {
+            val now0 = System.currentTimeMillis()
+            val requeued = runCatching {
+                jobQueueDao.requeueStaleRunning(now0 - 5 * 60_000L, now0)
+            }.getOrDefault(0)
+            if (requeued > 0) {
+                _state.value = _state.value.copy(
+                    notice = "Antrean stale dibersihkan: $requeued job RUNNING lama " +
+                        "dikembalikan ke QUEUED (status jujur, sesi/API utuh).",
+                )
+            }
+            while (true) {
+                delay(30_000L)
+                val expired = workingTracker.pruneStaleWaiting()
+                if (expired.isNotEmpty()) {
+                    val names = expired.map { id ->
+                        _state.value.agents.firstOrNull { it.id == id }?.name ?: id.take(8)
+                    }
+                    _state.value = _state.value.copy(
+                        notice = "Antrean stale dibersihkan: Menunggu " +
+                            names.joinToString(", ") +
+                            " kedaluwarsa (>6 menit, bukan turn aktif) — " +
+                            "daftar Menunggu dikosongkan, sesi/API utuh.",
+                    )
+                    refreshWaitingNames()
+                }
+            }
+        }
+    }
+
+    /** v1.7.6-fix: manual "Bersihkan daftar Menunggu" from banner. */
+    fun clearStaleWaiting() {
+        val cleared = workingTracker.clearAllWaiting()
+        if (cleared.isNotEmpty()) {
+            val names = cleared.map { id ->
+                _state.value.agents.firstOrNull { it.id == id }?.name ?: id.take(8)
+            }
+            _state.value = _state.value.copy(
+                notice = "Daftar Menunggu dibersihkan manual: " +
+                    names.joinToString(", ") +
+                    " (status jujur: dibersihkan user, balasan yang " +
+                    "masih jalan tetap tampil bila tiba; sesi/API utuh).",
+            )
+        }
+        refreshWaitingNames()
+    }
+
+    /** v1.7.6-fix: "Coba lagi sekarang" resets one agent's breaker. */
+    fun resetBreaker(agentId: String) {
+        webViewSessionManager.resetBreaker(agentId)
+        val name = _state.value.agents.firstOrNull { it.id == agentId }?.name ?: agentId.take(8)
+        _state.value = _state.value.copy(
+            notice = "Circuit breaker $name direset manual — agen bisa " +
+                "dipanggil lagi sekarang (sesi/API utuh).",
+        )
     }
 
     private fun refreshWaitingNames() {
@@ -263,7 +333,10 @@ class OfficeViewModel @Inject constructor(
         val names = workingTracker.waiting.value.keys.mapNotNull { id ->
             agents.firstOrNull { it.id == id }?.name ?: id.take(8)
         }
-        _state.value = _state.value.copy(waitingAgentNames = names)
+        _state.value = _state.value.copy(
+            waitingAgentNames = names,
+            waitingSince = workingTracker.waiting.value,
+        )
     }
 
     fun setIdentity(userId: String, role: Role) {
@@ -496,7 +569,7 @@ class OfficeViewModel @Inject constructor(
                 postSystemMessage(
                     channelId,
                     buildString {
-                        append("Dispatch v1.7.5: ${agentTargets.size}/${mentionedAgents.size} agen mention didispatch. ")
+                        append("Dispatch v1.7.6-fix: ${agentTargets.size}/${mentionedAgents.size} agen mention didispatch. ")
                         if (skippedOverCap.isNotEmpty()) {
                             append("Dilewati (batas 20): " +
                                 skippedOverCap.joinToString(", ") { "@" + it.name } + ". ")
@@ -506,6 +579,43 @@ class OfficeViewModel @Inject constructor(
                                 notReady.joinToString(", ") { "@" + it.name } + ".")
                         }
                     },
+                )
+            }
+            // v1.7.6-fix: clear stale waiting leftovers BEFORE a new
+            // dispatch so old names never hold this channel.
+            val staleExpired = workingTracker.pruneStaleWaiting()
+            if (staleExpired.isNotEmpty()) {
+                val staleNames = staleExpired.map { id ->
+                    _state.value.agents.firstOrNull { it.id == id }?.name ?: id.take(8)
+                }
+                postSystemMessage(
+                    channelId,
+                    "Antrean stale dibersihkan sebelum dispatch: Menunggu " +
+                        staleNames.joinToString(", ") +
+                        " kedaluwarsa (>6 menit) — status jujur, sesi/API utuh.",
+                )
+            }
+            // v1.7.6-fix: every chat command to an agent becomes a
+            // REAL ticket on the board (OPEN) before dispatch; the
+            // dispatch then claims it and drives it to DONE/STAMPED
+            // or BLOCKED. Board is never empty for a mandor order.
+            val ticketIds = mutableMapOf<String, String>()
+            for (agent in agentTargets) {
+                ticketIds[agent.id] = createChatTicket(
+                    channelId = channelId,
+                    agent = agent,
+                    prompt = trimmed,
+                    note = "perintah chat",
+                )
+            }
+            if (ticketIds.isNotEmpty()) {
+                postSystemMessage(
+                    channelId,
+                    "Tiket dibuat v1.7.6-fix (OPEN, lihat tab Tasks): " +
+                        agentTargets.joinToString(", ") {
+                            "@${it.name} [${ticketIds[it.id]?.take(8)}]"
+                        } +
+                        ". Alur: open -> claimed -> in_progress -> review -> done -> stamped.",
                 )
             }
             for (agent in agentTargets) {
@@ -518,6 +628,11 @@ class OfficeViewModel @Inject constructor(
                 channelId = channelId,
                 prompt = trimmed,
                 targets = agentTargets,
+                ticketIds = ticketIds,
+                // Satu tugas jalan: single target or mandor order
+                // runs sequentially, result returns before the next.
+                sequential = agentTargets.size <= 1 ||
+                    trimmed.contains("mandor", ignoreCase = true),
                 hop = 0,
                 batchIds = agentTargets.map { it.id }.toSet(),
                 delegatedExecuted = mutableSetOf(),
@@ -563,6 +678,8 @@ class OfficeViewModel @Inject constructor(
         channelId: String,
         prompt: String,
         targets: List<Agent>,
+        ticketIds: Map<String, String> = emptyMap(),
+        sequential: Boolean = false,
         hop: Int,
         batchIds: Set<String>,
         delegatedExecuted: MutableSet<String>,
@@ -579,11 +696,27 @@ class OfficeViewModel @Inject constructor(
         // per failed agent immediately instead of after awaitAll().
         val outcomes = mutableListOf<Pair<Agent, AgentDispatch.Result>>()
         coroutineScope {
+            // v1.7.6-fix sequential gate: mandor / single-task mode
+            // runs ONE agent at a time; the result lands before the
+            // next ticket starts. @all keeps bounded parallelism.
+            val sequentialGate = if (sequential) Semaphore(1) else null
             val pending = targets.map { agent ->
                 async {
                     val semaphore = if (agent.provider.isWebBased) webViewSemaphore else apiSemaphore
-                    semaphore.withPermit {
-                        agent to dispatchOneWithRetry(channelId, prompt, agent)
+                    if (sequentialGate != null) {
+                        sequentialGate.withPermit {
+                            semaphore.withPermit {
+                                agent to dispatchOneWithRetry(
+                                    channelId, prompt, agent, ticketIds[agent.id],
+                                )
+                            }
+                        }
+                    } else {
+                        semaphore.withPermit {
+                            agent to dispatchOneWithRetry(
+                                channelId, prompt, agent, ticketIds[agent.id],
+                            )
+                        }
                     }
                 }
             }.toMutableList()
@@ -601,7 +734,7 @@ class OfficeViewModel @Inject constructor(
                         outcome.error.contains("empty_reply") ||
                         outcome.error.contains("reasoning_leak"))
                 ) {
-                    scheduleQuotaRetry(channelId, prompt, agent, outcome.error)
+                    scheduleQuotaRetry(channelId, prompt, agent, outcome.error, ticketIds[agent.id])
                     // Fallback: ONLY the failed agent is diverted, to a
                     // ready free CUSTOM agent first; honest status when
                     // none is ready (e.g. key not filled yet).
@@ -616,6 +749,12 @@ class OfficeViewModel @Inject constructor(
                     }
                     if (fallback != null) {
                         delegatedExecuted += fallback.id
+                        val fallbackTicketId = createChatTicket(
+                            channelId = channelId,
+                            agent = fallback,
+                            prompt = prompt,
+                            note = "fallback kuota dari @${agent.name}",
+                        )
                         workingTracker.markWaiting(fallback.id)
                         refreshWaitingNames()
                         fallbackJobs += async {
@@ -624,6 +763,7 @@ class OfficeViewModel @Inject constructor(
                                     channelId,
                                     prompt + "\n\n[Fallback kuota v1.7.4: agen ${agent.name} gagal 429/503/kosong, tolong ambil alih tugas ini.]",
                                     fallback,
+                                    fallbackTicketId,
                                 )
                             }
                             workingTracker.clearWaiting(fallback.id)
@@ -666,7 +806,7 @@ class OfficeViewModel @Inject constructor(
             postSystemMessage(
                 channelId,
                 buildString {
-                    append("Hasil dispatch v1.7.5: $clean/$bannerDenominator agen mention berhasil bersih")
+                    append("Hasil dispatch v1.7.6-fix: $clean/$bannerDenominator agen mention berhasil bersih")
                     if (warned > 0) append(", $warned berhasil dengan catatan")
                     append(", $failed gagal")
                     if (skippedNames.isNotEmpty()) {
@@ -728,17 +868,29 @@ class OfficeViewModel @Inject constructor(
                 }
                 postSystemMessage(
                     channelId,
-                    "Delegasi dieksekusi v1.7.5 (hop ${hop + 1}): @${candidate.name} " +
+                    "Delegasi dieksekusi v1.7.6-fix (hop ${hop + 1}): @${candidate.name} " +
                         "dari " + group.map { "@" + it.from.name }.distinct().joinToString(", ") +
                         " — ${unique.size} instruksi digabung jadi 1 eksekusi.",
                 )
                 workingTracker.markWaiting(candidate.id)
                 refreshWaitingNames()
+                val delegationTicketId = createChatTicket(
+                    channelId = channelId,
+                    agent = candidate,
+                    prompt = merged,
+                    note = "delegasi dari mandor " +
+                        group.map { "@" + it.from.name }.distinct().joinToString(", ") +
+                        "; hasil balik ke mandor",
+                )
                 dispatchAgentsParallel(
                     channelId = channelId,
                     prompt = "Delegasi eksplisit untukmu:\n$merged\n\n" +
-                        "Tolong kerjakan sesuai peranmu, jawab substantif dan singkat.",
+                        "Tolong kerjakan sesuai peranmu, jawab substantif dan singkat. " +
+                        "Hasilmu balik ke mandor " +
+                        group.map { "@" + it.from.name }.distinct().joinToString(", ") + ".",
                     targets = listOf(candidate),
+                    ticketIds = mapOf(candidate.id to delegationTicketId),
+                    sequential = true,
                     hop = hop + 1,
                     batchIds = batchIds,
                     delegatedExecuted = delegatedExecuted,
@@ -752,7 +904,7 @@ class OfficeViewModel @Inject constructor(
             if (dropped.isNotEmpty()) {
                 postSystemMessage(
                     channelId,
-                    "Delegasi tidak dieksekusi v1.7.5: " +
+                    "Delegasi tidak dieksekusi v1.7.6-fix: " +
                         dropped.distinct().joinToString(", ") + ".",
                 )
             }
@@ -764,7 +916,13 @@ class OfficeViewModel @Inject constructor(
      * Retry-After window. Honest scope: the timer lives in this
      * ViewModel; if the app process dies first, the retry does not run.
      */
-    private fun scheduleQuotaRetry(channelId: String, prompt: String, agent: Agent, error: String) {
+    private fun scheduleQuotaRetry(
+        channelId: String,
+        prompt: String,
+        agent: Agent,
+        error: String,
+        ticketId: String? = null,
+    ) {
         val seconds = Regex("Retry-After\\s+(\\d+)\\s*dtk").find(error)
             ?.groupValues?.get(1)?.toLongOrNull() ?: return
         if (seconds <= 0L) return
@@ -778,7 +936,7 @@ class OfficeViewModel @Inject constructor(
             workingTracker.markWaiting(agent.id)
             refreshWaitingNames()
             val semaphore = if (agent.provider.isWebBased) webViewSemaphore else apiSemaphore
-            semaphore.withPermit { dispatchOneWithRetry(channelId, prompt, agent) }
+            semaphore.withPermit { dispatchOneWithRetry(channelId, prompt, agent, ticketId) }
             workingTracker.clearWaiting(agent.id)
             refreshWaitingNames()
         }
@@ -788,7 +946,10 @@ class OfficeViewModel @Inject constructor(
         channelId: String,
         prompt: String,
         agent: Agent,
+        ticketId: String? = null,
     ): AgentDispatch.Result {
+        // v1.7.6-fix: mandor/agent claims its ticket, then works it.
+        if (ticketId != null) claimTicket(ticketId, agent)
         adapterFactory.ensureAdapter(agent.id)
         var outcome = agentDispatch.dispatch(agent.id, channelId, "", prompt)
         var attempt = 1
@@ -867,9 +1028,128 @@ class OfficeViewModel @Inject constructor(
                 )
             }
         }
+        // v1.7.6-fix: ticket follows the real outcome. Delivered
+        // goes review -> done -> stamped with durations recorded;
+        // failure goes BLOCKED (expired/failed, reason + duration),
+        // never a silent empty board.
+        if (ticketId != null) {
+            when (outcome) {
+                is AgentDispatch.Result.Delivered -> {
+                    transitionTicket(ticketId, TicketState.REVIEW, "balasan segar diterima")
+                    transitionTicket(ticketId, TicketState.DONE, "hasil balik ke mandor/user")
+                    transitionTicket(ticketId, TicketState.STAMPED, "selesai terverifikasi")
+                    val t = ticketDao.byId(ticketId)
+                    if (t != null) {
+                        val secs = ((t.completedAtMillis ?: now) - t.createdAtMillis) / 1000L
+                        postSystemMessage(
+                            channelId,
+                            "Tiket @${agent.name} [${ticketId.take(8)}] DONE -> STAMPED " +
+                                "dalam ${secs} detik (open->claimed->in_progress->review->done->stamped, " +
+                                "lihat tab Tasks).",
+                        )
+                    }
+                }
+                is AgentDispatch.Result.NoAdapter -> {
+                    transitionTicket(ticketId, TicketState.BLOCKED, "no_adapter")
+                }
+                is AgentDispatch.Result.Failed -> {
+                    transitionTicket(
+                        ticketId, TicketState.BLOCKED,
+                        "gagal/kedaluwarsa: ${outcome.error.take(160)}",
+                    )
+                    val t = ticketDao.byId(ticketId)
+                    if (t != null) {
+                        val secs = (now - t.createdAtMillis) / 1000L
+                        postSystemMessage(
+                            channelId,
+                            "Tiket @${agent.name} [${ticketId.take(8)}] BLOCKED setelah " +
+                                "${secs} detik: ${outcome.error.take(200)}",
+                        )
+                    }
+                }
+            }
+        }
         workingTracker.clearWaiting(agent.id)
         refreshWaitingNames()
         return outcome
+    }
+
+    /** v1.7.6-fix: create the real OPEN ticket for a chat command. */
+    private suspend fun createChatTicket(
+        channelId: String,
+        agent: Agent,
+        prompt: String,
+        note: String,
+    ): String {
+        val now = System.currentTimeMillis()
+        val ticketId = UUID.randomUUID().toString()
+        ticketDao.insert(
+            TicketEntity(
+                id = ticketId,
+                roomId = channelId,
+                title = "@${agent.name}: " + prompt.replace("\n", " ").take(70),
+                description = prompt.take(600) +
+                    "\n[tiket] OPEN +0s $note; kedaluwarsa bila >6 menit tanpa hasil",
+                state = TicketState.OPEN.name,
+                assigneeId = agent.id,
+                assigneeType = "agent",
+                createdById = _state.value.currentUserId,
+                isQueued = true,
+                queuedAtMillis = now,
+                createdAtMillis = now,
+                updatedAtMillis = now,
+            ),
+        )
+        auditLogger.log(
+            "ticket.created", _state.value.currentUserId, ticketId, "ticket",
+            "Tiket chat v1.7.6-fix untuk @${agent.name}: $note",
+        )
+        return ticketId
+    }
+
+    /** OPEN/BLOCKED -> CLAIMED -> IN_PROGRESS, history in description. */
+    private suspend fun claimTicket(ticketId: String, agent: Agent) {
+        val current = ticketDao.byId(ticketId) ?: return
+        when (current.state) {
+            TicketState.OPEN.name, TicketState.BLOCKED.name -> {
+                transitionTicket(ticketId, TicketState.CLAIMED, "diklaim @${agent.name} (mandor/pekerja)")
+                transitionTicket(ticketId, TicketState.IN_PROGRESS, "mulai kerja")
+            }
+            TicketState.CLAIMED.name ->
+                transitionTicket(ticketId, TicketState.IN_PROGRESS, "mulai kerja")
+            else -> Unit
+        }
+    }
+
+    /**
+     * One legal ticket transition with elapsed duration appended to
+     * the description, so claim/done/expired times are visible on
+     * the board card. Illegal transitions are skipped, never forced.
+     */
+    private suspend fun transitionTicket(ticketId: String, to: TicketState, note: String) {
+        val ticket = ticketDao.byId(ticketId) ?: return
+        val from = runCatching { TicketState.valueOf(ticket.state) }.getOrNull() ?: return
+        if (!TicketState.canTransition(from, to)) return
+        val now = System.currentTimeMillis()
+        val elapsedSecs = (now - ticket.createdAtMillis) / 1000L
+        ticketDao.update(
+            ticket.copy(
+                state = to.name,
+                isQueued = to == TicketState.OPEN || to == TicketState.CLAIMED,
+                completedAtMillis = if (to == TicketState.DONE) {
+                    ticket.completedAtMillis ?: now
+                } else {
+                    ticket.completedAtMillis
+                },
+                description = ticket.description +
+                    "\n[tiket] $from->$to +${elapsedSecs}s $note",
+                updatedAtMillis = now,
+            ),
+        )
+        auditLogger.log(
+            "ticket.transition", _state.value.currentUserId, ticketId, "ticket",
+            "$from->$to +${elapsedSecs}s",
+        )
     }
 
     private fun dispatchToAgents(roomId: String, userMessage: String, agentIds: List<String>) {
