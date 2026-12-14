@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 23 // v1.7.6-fix pantauan mandor (14 Des 2026 sore)
-        versionName = "1.7.6"
+        versionCode = 24 // v1.7.7 relay mandor autopilot (14 Des 2026)
+        versionName = "1.7.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

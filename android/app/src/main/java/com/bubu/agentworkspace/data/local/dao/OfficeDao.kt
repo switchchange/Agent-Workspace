@@ -55,6 +55,10 @@ interface TicketDao {
     @Query("SELECT * FROM tickets WHERE id = :id LIMIT 1")
     suspend fun byId(id: String): TicketEntity?
 
+    /** v1.7.7: sweep tiket expired lama -> BLOCKED. */
+    @Query("SELECT * FROM tickets ORDER BY createdAtMillis ASC")
+    suspend fun allTickets(): List<TicketEntity>
+
     @Query("SELECT * FROM tickets WHERE roomId = :roomId ORDER BY createdAtMillis ASC")
     fun ticketsForRoom(roomId: String): Flow<List<TicketEntity>>
 

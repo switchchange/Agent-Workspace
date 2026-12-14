@@ -117,6 +117,9 @@ data class OfficeUiState(
     val smartSwitchMention: String? = null,
     /** v1.6 Best-Quota Handoff prefill text for the composer. */
     val handoffPrefill: String? = null,
+    /** v1.7.7 relay mandor: kartu progres Office. */
+    val relayProgress: String? = null,
+    val relayRunning: Boolean = false,
     val currentRole: Role = Role.MEMBER,
     val currentUserId: String = "",
 )
@@ -154,6 +157,10 @@ class OfficeViewModel @Inject constructor(
     private val apiSemaphore = Semaphore(2)
     private val webViewSemaphore = Semaphore(2) // v1.7.4: 2 Muse WebView paralel (pool 3, per-agen mutex+profil terisolasi); fallback cookie-swap tetap serial via mutex-nya
     private var activeCollectedChannelId: String? = null
+    private var relayJob: Job? = null
+    @Volatile private var relayStopRequested = false
+    @Volatile private var relayActiveIndukId: String? = null
+    @Volatile private var relayActiveChildId: String? = null
     private var messagesJob: Job? = null
     private var ticketsJob: Job? = null
 
@@ -280,6 +287,15 @@ class OfficeViewModel @Inject constructor(
                 _state.value = _state.value.copy(
                     notice = "Antrean stale dibersihkan: $requeued job RUNNING lama " +
                         "dikembalikan ke QUEUED (status jujur, sesi/API utuh).",
+                )
+            }
+            // v1.7.7: tiket expired lama otomatis BLOCKED (bukan
+            // label saja), sesi/API utuh.
+            val swept = sweepExpiredTickets()
+            if (swept > 0) {
+                _state.value = _state.value.copy(
+                    notice = "Tiket expired lama otomatis BLOCKED: $swept tiket " +
+                        "(>6 menit tanpa hasil, alasan jujur di kartu; sesi/API utuh).",
                 )
             }
             while (true) {
@@ -594,6 +610,50 @@ class OfficeViewModel @Inject constructor(
                         staleNames.joinToString(", ") +
                         " kedaluwarsa (>6 menit) — status jujur, sesi/API utuh.",
                 )
+            }
+            // v1.7.7 Relay Mandor: sekali chat ke mandor Planner
+            // (atau satu agen) memuat mandor/autopilot/relay masuk
+            // mode relay autopilot. Chat biasa tidak berubah.
+            val relayKeywords = listOf("mandor", "autopilot", "relay")
+            val mandorAgent = agentTargets.firstOrNull {
+                it.name.equals("Planner", ignoreCase = true)
+            } ?: agentTargets.singleOrNull()
+            if (mandorAgent != null && relayKeywords.any {
+                    trimmed.contains(it, ignoreCase = true)
+                } && relayJob?.isActive != true) {
+                val indukId = createChatTicket(
+                    channelId = channelId,
+                    agent = mandorAgent,
+                    prompt = trimmed,
+                    note = "tiket induk relay mandor v1.7.7",
+                    titlePrefix = "Relay induk @${mandorAgent.name}: ",
+                    extraDescription = "[RELAY|run:${System.currentTimeMillis()}|parent:induk|step:0/0|rev:0|retry:0]",
+                )
+                postSystemMessage(
+                    channelId,
+                    "Relay Mandor v1.7.7 dimulai: tiket induk [${indukId.take(8)}] " +
+                        "@${mandorAgent.name}. Mandor menyusun rencana tahap, hasil tiap " +
+                        "tahap balik ke mandor untuk putusan LANJUT/REVISI/GAGAL, " +
+                        "FINAL dikirim ke Master. Maks 8 tahap, 2 revisi/tahap, " +
+                        "1 retry/tahap. Tombol Stop relay ada di kartu progres Office.",
+                )
+                relayStopRequested = false
+                relayJob = viewModelScope.launch {
+                    runRelayMandor(channelId, mandorAgent, trimmed, indukId)
+                }
+                _state.value = _state.value.copy(replyToId = null, error = infoError)
+                return@launch
+            }
+            if (mandorAgent != null && relayKeywords.any {
+                    trimmed.contains(it, ignoreCase = true)
+                } && relayJob?.isActive == true) {
+                postSystemMessage(
+                    channelId,
+                    "Relay Mandor masih jalan — perintah relay baru tidak dimulai " +
+                        "bersamaan. Pantau kartu progres atau tekan Stop relay dulu.",
+                )
+                _state.value = _state.value.copy(replyToId = null, error = infoError)
+                return@launch
             }
             // v1.7.6-fix: every chat command to an agent becomes a
             // REAL ticket on the board (OPEN) before dispatch; the
@@ -947,6 +1007,7 @@ class OfficeViewModel @Inject constructor(
         prompt: String,
         agent: Agent,
         ticketId: String? = null,
+        relayMode: Boolean = false,
     ): AgentDispatch.Result {
         // v1.7.6-fix: mandor/agent claims its ticket, then works it.
         if (ticketId != null) claimTicket(ticketId, agent)
@@ -1036,10 +1097,19 @@ class OfficeViewModel @Inject constructor(
             when (outcome) {
                 is AgentDispatch.Result.Delivered -> {
                     transitionTicket(ticketId, TicketState.REVIEW, "balasan segar diterima")
+                    if (relayMode) {
+                        // v1.7.7: hasil REVIEW dikirim balik ke mandor;
+                        // DONE/STAMPED hanya sesudah putusan LANJUT.
+                        postSystemMessage(
+                            channelId,
+                            "Relay: hasil @${agent.name} [${ticketId.take(8)}] masuk REVIEW, " +
+                                "dikirim balik ke mandor untuk putusan.",
+                        )
+                    } else {
                     transitionTicket(ticketId, TicketState.DONE, "hasil balik ke mandor/user")
                     transitionTicket(ticketId, TicketState.STAMPED, "selesai terverifikasi")
                     val t = ticketDao.byId(ticketId)
-                    if (t != null) {
+                    if (t != null && !relayMode) {
                         val secs = ((t.completedAtMillis ?: now) - t.createdAtMillis) / 1000L
                         postSystemMessage(
                             channelId,
@@ -1047,6 +1117,7 @@ class OfficeViewModel @Inject constructor(
                                 "dalam ${secs} detik (open->claimed->in_progress->review->done->stamped, " +
                                 "lihat tab Tasks).",
                         )
+                    }
                     }
                 }
                 is AgentDispatch.Result.NoAdapter -> {
@@ -1080,6 +1151,8 @@ class OfficeViewModel @Inject constructor(
         agent: Agent,
         prompt: String,
         note: String,
+        titlePrefix: String? = null,
+        extraDescription: String? = null,
     ): String {
         val now = System.currentTimeMillis()
         val ticketId = UUID.randomUUID().toString()
@@ -1087,8 +1160,10 @@ class OfficeViewModel @Inject constructor(
             TicketEntity(
                 id = ticketId,
                 roomId = channelId,
-                title = "@${agent.name}: " + prompt.replace("\n", " ").take(70),
-                description = prompt.take(600) +
+                title = (titlePrefix ?: "@${agent.name}: ") +
+                    prompt.replace("\n", " ").take(70),
+                description = (extraDescription?.let { it + "\n" } ?: "") +
+                    prompt.take(600) +
                     "\n[tiket] OPEN +0s $note; kedaluwarsa bila >6 menit tanpa hasil",
                 state = TicketState.OPEN.name,
                 assigneeId = agent.id,
@@ -1115,8 +1190,8 @@ class OfficeViewModel @Inject constructor(
                 transitionTicket(ticketId, TicketState.CLAIMED, "diklaim @${agent.name} (mandor/pekerja)")
                 transitionTicket(ticketId, TicketState.IN_PROGRESS, "mulai kerja")
             }
-            TicketState.CLAIMED.name ->
-                transitionTicket(ticketId, TicketState.IN_PROGRESS, "mulai kerja")
+            TicketState.CLAIMED.name, TicketState.REVIEW.name ->
+                transitionTicket(ticketId, TicketState.IN_PROGRESS, "mulai kerja/revisi")
             else -> Unit
         }
     }
@@ -1150,6 +1225,492 @@ class OfficeViewModel @Inject constructor(
             "ticket.transition", _state.value.currentUserId, ticketId, "ticket",
             "$from->$to +${elapsedSecs}s",
         )
+    }
+
+
+    // ================= v1.7.7 Relay Mandor =================
+    // Sekali perintah ke mandor -> rencana TAHAP -> tiket anak
+    // berurutan -> hasil REVIEW balik ke mandor -> putusan
+    // LANJUT/REVISI/GAGAL -> FINAL ke Master. Metadata relay
+    // disimpan di deskripsi tiket (tanpa migrasi Room, konsultasi
+    // Gemini Carbon 14 Des 2026; Claude kuota habis).
+
+    fun stopRelay() {
+        relayStopRequested = true
+        val induk = relayActiveIndukId
+        val child = relayActiveChildId
+        relayJob?.cancel()
+        viewModelScope.launch {
+            if (child != null) {
+                transitionTicket(child, TicketState.BLOCKED, "dihentikan Master (Stop relay)")
+            }
+            if (induk != null) {
+                transitionTicket(induk, TicketState.BLOCKED, "dihentikan Master (Stop relay)")
+            }
+            _state.value = _state.value.copy(
+                relayRunning = false,
+                relayProgress = "Relay dihentikan Master — tahap jalan BLOCKED, sesi/API agen utuh.",
+                notice = "Stop relay: tahap jalan ditandai BLOCKED dihentikan Master (sesi/API utuh).",
+            )
+        }
+    }
+
+    private fun setRelayProgress(text: String, running: Boolean = true) {
+        _state.value = _state.value.copy(relayProgress = text, relayRunning = running)
+    }
+
+    /** Tiket chat/relay lama >6 menit non-terminal -> BLOCKED. */
+    private suspend fun sweepExpiredTickets(): Int {
+        val now = System.currentTimeMillis()
+        val all = runCatching { ticketDao.allTickets() }.getOrDefault(emptyList())
+        var swept = 0
+        for (t in all) {
+            val nonTerminal = t.state in setOf(
+                TicketState.OPEN.name, TicketState.CLAIMED.name,
+                TicketState.IN_PROGRESS.name,
+            )
+            val isChatOrRelay = t.description.contains("[tiket]") ||
+                t.description.contains("[RELAY")
+            if (nonTerminal && isChatOrRelay &&
+                now - t.updatedAtMillis > 6 * 60_000L &&
+                relayJob?.isActive != true
+            ) {
+                transitionTicket(
+                    t.id, TicketState.BLOCKED,
+                    "expired otomatis v1.7.7: >6 menit tanpa hasil, tidak menggantung",
+                )
+                swept++
+            }
+        }
+        return swept
+    }
+
+    private fun cleanRelayText(raw: String): String = raw
+        .replace(Regex("[\\u200B-\\u200D\\uFEFF]"), "")
+        .replace("**", "")
+
+    private data class RelayStage(
+        val n: Int, val agent: Agent, val task: String, val doneWhen: String,
+    )
+
+    private fun parseRelayStages(raw: String, mandor: Agent): List<RelayStage> {
+        val text = cleanRelayText(raw)
+        val pattern = Regex(
+            "\\[\\[\\s*TAHAP\\s+(\\d+)\\s*\\|\\s*@?([^\\]|]+?)\\s*\\|\\s*(.*?)\\s*\\|\\s*selesai\\s*bila\\s*:\\s*(.*?)\\s*\\]\\]",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        return pattern.findAll(text).mapNotNull { m ->
+            val name = m.groupValues[2].trim().removePrefix("@")
+            val agent = _state.value.agents.firstOrNull {
+                it.name.equals(name, ignoreCase = true)
+            } ?: return@mapNotNull null
+            if (agent.id == mandor.id) return@mapNotNull null
+            RelayStage(
+                n = m.groupValues[1].toIntOrNull() ?: 0,
+                agent = agent,
+                task = m.groupValues[3].trim(),
+                doneWhen = m.groupValues[4].trim(),
+            )
+        }.filter { it.task.isNotBlank() }
+            .sortedBy { it.n }.take(8)
+    }
+
+    private data class RelayDecision(val kind: String, val note: String)
+
+    private fun parseRelayDecision(raw: String): RelayDecision? {
+        val text = cleanRelayText(raw)
+        val pattern = Regex(
+            "\\[\\[\\s*PUTUSAN\\s*:\\s*(LANJUT|REVISI|GAGAL|RETRY|GANTI|BERHENTI)(?:\\s*\\|\\s*(.*?))?\\s*\\]\\]",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        val m = pattern.findAll(text).lastOrNull() ?: return null
+        return RelayDecision(m.groupValues[1].uppercase(), m.groupValues[2].trim())
+    }
+
+    private fun parseRelayFinal(raw: String): String? {
+        val text = cleanRelayText(raw)
+        val pattern = Regex(
+            "\\[\\[\\s*FINAL\\s*(?:[:|]\\s*)?(.*?)\\s*\\]\\]",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+        pattern.findAll(text).lastOrNull()?.let {
+            val body = it.groupValues[1].trim()
+            if (body.isNotBlank()) return body
+        }
+        val idx = text.uppercase().lastIndexOf("[[FINAL")
+        if (idx >= 0) {
+            val tail = text.substring(idx).substringAfter("]]", "")
+                .ifBlank { text.substring(idx).removePrefix("[[FINAL").trim(' ', ':', '|') }
+            if (tail.isNotBlank()) return tail.trim()
+        }
+        return null
+    }
+
+    /** Dispatch satu agen relay, tanpa tiket baru, hasil apa adanya. */
+    private suspend fun dispatchRelayAgent(
+        channelId: String,
+        agent: Agent,
+        prompt: String,
+        ticketId: String?,
+    ): AgentDispatch.Result? {
+        workingTracker.markWaiting(agent.id)
+        refreshWaitingNames()
+        val timeoutMs = if (agent.provider.isWebBased) 420_000L else 240_000L
+        return try {
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                val semaphore = if (agent.provider.isWebBased) webViewSemaphore else apiSemaphore
+                semaphore.withPermit {
+                    dispatchOneWithRetry(channelId, prompt, agent, ticketId, relayMode = true)
+                }
+            }
+        } finally {
+            workingTracker.clearWaiting(agent.id)
+            refreshWaitingNames()
+        }
+    }
+
+    private fun outcomeText(outcome: AgentDispatch.Result?): String? =
+        (outcome as? AgentDispatch.Result.Delivered)?.text?.takeIf { it.isNotBlank() }
+
+    private fun outcomeError(outcome: AgentDispatch.Result?): String = when (outcome) {
+        null -> "timeout tahap relay (batas waktu lewat, balasan tidak terverifikasi)"
+        is AgentDispatch.Result.Failed -> outcome.error
+        is AgentDispatch.Result.NoAdapter -> "no_adapter"
+        is AgentDispatch.Result.Delivered -> "balasan kosong"
+    }
+
+    private suspend fun runRelayMandor(
+        channelId: String,
+        mandor: Agent,
+        userPrompt: String,
+        indukId: String,
+    ) {
+        relayActiveIndukId = indukId
+        val runId = System.currentTimeMillis()
+        try {
+            sweepExpiredTickets()
+            claimTicket(indukId, mandor)
+            setRelayProgress("Relay: @${mandor.name} menyusun rencana tahap…")
+            val team = _state.value.agents.filter { it.id != mandor.id }
+            val teamList = team.joinToString(", ") { "@" + it.name }
+            val planPrompt = """
+                Kamu mandor autopilot relay. Perintah Master: $userPrompt
+
+                Tim yang siap (pilih hanya dari daftar ini, jangan pilih dirimu): $teamList
+
+                Susun rencana tahap berurutan MAKS 8 tahap. Bila Master minta 1 agen saja, buat tepat 1 tahap. Jangan kerjakan tugasnya sendiri, jangan pakai format DELEGASI.
+                Balas HANYA daftar tahap, satu baris per tahap, format persis:
+                [[TAHAP 1 | @NamaAgen | tugas singkat konkret | selesai bila: kriteria]]
+                [[TAHAP 2 | @NamaAgen | tugas singkat konkret | selesai bila: kriteria]]
+                Hasil tiap tahap akan balik kepadamu untuk putusan LANJUT/REVISI/GAGAL sebelum tahap berikut jalan.
+            """.trimIndent()
+            var planOutcome = dispatchRelayAgent(channelId, mandor, planPrompt, null)
+            var stages = outcomeText(planOutcome)?.let { parseRelayStages(it, mandor) }.orEmpty()
+            if (stages.isEmpty() && !relayStopRequested) {
+                postSystemMessage(
+                    channelId,
+                    "Relay: rencana mandor belum bisa di-parse (${outcomeError(planOutcome).take(120)}), " +
+                        "mandor diminta ulang sekali dengan format contoh.",
+                )
+                planOutcome = dispatchRelayAgent(
+                    channelId, mandor,
+                    "Format rencana tadi tidak valid. Balas HANYA baris persis seperti contoh ini, " +
+                        "agen hanya dari tim: $teamList\n" +
+                        "[[TAHAP 1 | @NamaAgen | tugas singkat | selesai bila: kriteria]]\n" +
+                        "Maks 8 tahap, tanpa teks lain. Perintah Master: $userPrompt",
+                    null,
+                )
+                stages = outcomeText(planOutcome)?.let { parseRelayStages(it, mandor) }.orEmpty()
+            }
+            if (stages.isEmpty()) {
+                transitionTicket(indukId, TicketState.BLOCKED, "rencana mandor gagal di-parse 2x")
+                postSystemMessage(
+                    channelId,
+                    "Relay berhenti jujur: rencana mandor gagal di-parse sesudah diminta ulang sekali " +
+                        "(${outcomeError(planOutcome).take(160)}). Tidak ada rencana karangan, " +
+                        "tiket induk BLOCKED.",
+                )
+                setRelayProgress("Relay gagal: rencana mandor tidak ter-parse, induk BLOCKED.", running = false)
+                return
+            }
+            // Tiket anak berurutan OPEN di board.
+            val childIds = mutableListOf<String>()
+            for ((idx, stage) in stages.withIndex()) {
+                val childId = createChatTicket(
+                    channelId = channelId,
+                    agent = stage.agent,
+                    prompt = stage.task,
+                    note = "tiket anak relay tahap ${idx + 1}/${stages.size}, induk ${indukId.take(8)}",
+                    titlePrefix = "Relay tahap ${idx + 1}/${stages.size} @${stage.agent.name}: ",
+                    extraDescription = "[RELAY|run:$runId|parent:$indukId|step:${idx + 1}/${stages.size}|rev:0|retry:0]\n" +
+                        "selesai bila: ${stage.doneWhen}",
+                )
+                childIds += childId
+            }
+            postSystemMessage(
+                channelId,
+                "Relay rencana mandor ter-parse: ${stages.size} tahap — " +
+                    stages.mapIndexed { i, st -> "${i + 1}. @${st.agent.name} [${childIds[i].take(8)}]" }
+                        .joinToString(", ") +
+                    " (tiket anak OPEN berurutan di tab Tasks).",
+            )
+            val stageResults = mutableListOf<String>()
+            var lastResult = ""
+            for ((idx, stage) in stages.withIndex()) {
+                val childId = childIds[idx]
+                relayActiveChildId = childId
+                var currentAgent = stage.agent
+                var currentTask = stage.task
+                var rev = 0
+                var retry = 0
+                var ganti = 0
+                var stageDone = false
+                while (!stageDone) {
+                    if (relayStopRequested) {
+                        transitionTicket(childId, TicketState.BLOCKED, "dihentikan Master (Stop relay)")
+                        transitionTicket(indukId, TicketState.BLOCKED, "dihentikan Master (Stop relay)")
+                        setRelayProgress("Relay dihentikan Master di tahap ${idx + 1}/${stages.size}.", running = false)
+                        return
+                    }
+                    setRelayProgress(
+                        "Relay tahap ${idx + 1}/${stages.size} — @${currentAgent.name} in_progress " +
+                            "(revisi $rev/2, retry $retry/1)",
+                    )
+                    val workerPrompt = buildString {
+                        append("Tugas relay tahap ${idx + 1}/${stages.size} dari mandor @${mandor.name}: $currentTask\n")
+                        append("Selesai bila: ${stage.doneWhen}\n")
+                        if (lastResult.isNotBlank()) {
+                            append("Hasil tahap sebelumnya: ${lastResult.take(900)}\n")
+                        }
+                        append("Perintah Master: $userPrompt\n")
+                        append("Kerjakan sesuai peranmu, jawab substantif dan konkret. ")
+                        append("Jangan pakai format DELEGASI/TAHAP/PUTUSAN. Hasilmu balik ke mandor untuk dinilai.")
+                    }
+                    val outcome = dispatchRelayAgent(channelId, currentAgent, workerPrompt, childId)
+                    val resultText = outcomeText(outcome)
+                    if (resultText == null) {
+                        // Gagal/expired: BLOCKED jujur, mandor putuskan.
+                        val err = outcomeError(outcome)
+                        val cur = ticketDao.byId(childId)
+                        if (cur != null && cur.state != TicketState.BLOCKED.name) {
+                            transitionTicket(childId, TicketState.BLOCKED, "gagal/expired relay: ${err.take(160)}")
+                        }
+                        postSystemMessage(
+                            channelId,
+                            "Relay tahap ${idx + 1}/${stages.size} @${currentAgent.name} BLOCKED: " +
+                                "${err.take(200)} — mandor memutuskan retry/ganti/berhenti.",
+                        )
+                        val recovery = askMandorRecovery(
+                            channelId, mandor, idx + 1, stages.size, currentAgent, err, retry, ganti, teamList,
+                        ) ?: run {
+                            transitionTicket(indukId, TicketState.BLOCKED, "putusan recovery mandor gagal di-parse")
+                            postSystemMessage(channelId, "Relay berhenti jujur: putusan recovery mandor gagal di-parse sesudah diminta ulang sekali, induk BLOCKED.")
+                            setRelayProgress("Relay berhenti di tahap ${idx + 1}/${stages.size} (BLOCKED).", running = false)
+                            return
+                        }
+                        when (recovery.kind) {
+                            "RETRY" -> if (retry < 1) {
+                                retry++
+                                postSystemMessage(channelId, "Putusan mandor: RETRY tahap ${idx + 1} agen sama @${currentAgent.name} (retry $retry/1).")
+                                continue
+                            } else {
+                                transitionTicket(indukId, TicketState.BLOCKED, "retry habis, mandor minta retry lagi")
+                                postSystemMessage(channelId, "Relay berhenti: retry tahap ${idx + 1} sudah habis (maks 1), induk BLOCKED.")
+                                setRelayProgress("Relay berhenti tahap ${idx + 1}/${stages.size} (retry habis).", running = false)
+                                return
+                            }
+                            "GANTI" -> {
+                                val newName = recovery.note.removePrefix("@").trim()
+                                    .split(" ", "|").firstOrNull()?.trim().orEmpty()
+                                val newAgent = _state.value.agents.firstOrNull {
+                                    it.name.equals(newName, ignoreCase = true) && it.id != mandor.id
+                                }
+                                if (newAgent != null && ganti < 1) {
+                                    ganti++; rev = 0; currentAgent = newAgent
+                                    ticketDao.byId(childId)?.let { t ->
+                                        ticketDao.update(t.copy(assigneeId = newAgent.id, updatedAtMillis = System.currentTimeMillis()))
+                                    }
+                                    postSystemMessage(channelId, "Putusan mandor: GANTI tahap ${idx + 1} ke @${newAgent.name}.")
+                                    continue
+                                }
+                                transitionTicket(indukId, TicketState.BLOCKED, "ganti agen tidak valid/habis: ${recovery.note.take(80)}")
+                                postSystemMessage(channelId, "Relay berhenti: ganti agen tidak valid atau sudah habis, induk BLOCKED.")
+                                setRelayProgress("Relay berhenti tahap ${idx + 1}/${stages.size} (ganti gagal).", running = false)
+                                return
+                            }
+                            else -> {
+                                transitionTicket(indukId, TicketState.BLOCKED, "mandor BERHENTI: ${recovery.note.take(140)}")
+                                postSystemMessage(channelId, "Putusan mandor: BERHENTI tahap ${idx + 1} — ${recovery.note}. Relay berhenti, induk BLOCKED, lapor ke Master.")
+                                setRelayProgress("Relay berhenti tahap ${idx + 1}/${stages.size} atas putusan mandor.", running = false)
+                                return
+                            }
+                        }
+                    }
+                    // Hasil REVIEW balik ke mandor untuk putusan.
+                    setRelayProgress(
+                        "Relay tahap ${idx + 1}/${stages.size} — hasil @${currentAgent.name} REVIEW, " +
+                            "menunggu putusan mandor @${mandor.name}",
+                    )
+                    val decision = askMandorDecision(
+                        channelId, mandor, idx + 1, stages.size, currentAgent,
+                        stage.doneWhen, resultText, rev,
+                    ) ?: run {
+                        transitionTicket(childId, TicketState.BLOCKED, "putusan mandor gagal di-parse 2x")
+                        transitionTicket(indukId, TicketState.BLOCKED, "putusan mandor gagal di-parse 2x")
+                        postSystemMessage(channelId, "Relay berhenti jujur: putusan mandor gagal di-parse sesudah diminta ulang sekali, tahap + induk BLOCKED.")
+                        setRelayProgress("Relay berhenti tahap ${idx + 1}/${stages.size} (putusan tidak ter-parse).", running = false)
+                        return
+                    }
+                    postSystemMessage(
+                        channelId,
+                        "Putusan mandor tahap ${idx + 1}/${stages.size}: ${decision.kind}" +
+                            if (decision.note.isNotBlank()) " | ${decision.note}" else "",
+                    )
+                    when (decision.kind) {
+                        "LANJUT" -> {
+                            transitionTicket(childId, TicketState.DONE, "putusan mandor LANJUT")
+                            transitionTicket(childId, TicketState.STAMPED, "tahap relay selesai")
+                            stageResults += "Tahap ${idx + 1} @${currentAgent.name}: ${resultText.take(700)}"
+                            lastResult = resultText
+                            stageDone = true
+                        }
+                        "REVISI" -> if (rev < 2) {
+                            rev++
+                            currentTask = stage.task +
+                                "\nCatatan revisi mandor ($rev/2): ${decision.note}" +
+                                "\nHasil sebelumnya yang harus diperbaiki: ${resultText.take(700)}"
+                            postSystemMessage(channelId, "Relay revisi $rev/2 tahap ${idx + 1} ke agen sama @${currentAgent.name}, hasil balik ke mandor lagi.")
+                            continue
+                        } else {
+                            transitionTicket(childId, TicketState.BLOCKED, "revisi maks 2 habis")
+                            transitionTicket(indukId, TicketState.BLOCKED, "revisi maks 2 habis tahap ${idx + 1}")
+                            postSystemMessage(channelId, "Relay berhenti: revisi tahap ${idx + 1} sudah maks 2, induk BLOCKED, lapor ke Master.")
+                            setRelayProgress("Relay berhenti tahap ${idx + 1}/${stages.size} (revisi habis).", running = false)
+                            return
+                        }
+                        else -> {
+                            transitionTicket(childId, TicketState.BLOCKED, "putusan mandor GAGAL: ${decision.note.take(140)}")
+                            transitionTicket(indukId, TicketState.BLOCKED, "putusan mandor GAGAL tahap ${idx + 1}")
+                            postSystemMessage(channelId, "Relay berhenti atas putusan mandor GAGAL tahap ${idx + 1}: ${decision.note}. Induk BLOCKED, lapor ke Master.")
+                            setRelayProgress("Relay berhenti tahap ${idx + 1}/${stages.size} (putusan GAGAL).", running = false)
+                            return
+                        }
+                    }
+                }
+            }
+            // Semua tahap stamped -> mandor FINAL ke Master.
+            setRelayProgress("Relay ${stages.size}/${stages.size} tahap stamped — mandor menyusun FINAL…")
+            val finalPrompt = """
+                Semua tahap relay selesai dan stamped. Hasil tiap tahap:
+                ${stageResults.joinToString("\n")}
+                Perintah Master: $userPrompt
+                Susun hasil final untuk Master. Balas dengan format persis:
+                [[FINAL | hasil final lengkap dan konkret untuk Master]]
+            """.trimIndent()
+            var finalOutcome = dispatchRelayAgent(channelId, mandor, finalPrompt, null)
+            var finalText = outcomeText(finalOutcome)?.let { parseRelayFinal(it) }
+            if (finalText == null && !relayStopRequested) {
+                finalOutcome = dispatchRelayAgent(
+                    channelId, mandor,
+                    "Format FINAL tadi tidak valid. Balas HANYA: [[FINAL | hasil final untuk Master]] " +
+                        "berdasarkan hasil tahap: ${stageResults.joinToString(" ; ").take(1500)}",
+                    null,
+                )
+                finalText = outcomeText(finalOutcome)?.let { parseRelayFinal(it) }
+            }
+            if (finalText == null) {
+                transitionTicket(indukId, TicketState.BLOCKED, "FINAL mandor gagal di-parse 2x")
+                postSystemMessage(
+                    channelId,
+                    "Relay berhenti jujur: semua tahap stamped tetapi FINAL mandor gagal di-parse " +
+                        "sesudah diminta ulang sekali (${outcomeError(finalOutcome).take(140)}), induk BLOCKED.",
+                )
+                setRelayProgress("Relay tahap selesai, FINAL gagal di-parse, induk BLOCKED.", running = false)
+                return
+            }
+            postSystemMessage(channelId, "FINAL relay untuk Master dari mandor @${mandor.name}: $finalText")
+            transitionTicket(indukId, TicketState.REVIEW, "FINAL mandor terkirim ke Master")
+            transitionTicket(indukId, TicketState.DONE, "relay selesai")
+            transitionTicket(indukId, TicketState.STAMPED, "induk relay stamped")
+            postSystemMessage(
+                channelId,
+                "Relay Mandor selesai: ${stages.size}/${stages.size} tahap stamped, " +
+                    "tiket induk [${indukId.take(8)}] STAMPED, FINAL sudah dikirim ke Master.",
+            )
+            setRelayProgress(
+                "Relay selesai ${stages.size}/${stages.size} — FINAL terkirim ke Master, induk STAMPED.",
+                running = false,
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            relayActiveChildId?.let {
+                transitionTicket(it, TicketState.BLOCKED, "dihentikan Master (Stop relay)")
+            }
+            transitionTicket(indukId, TicketState.BLOCKED, "dihentikan Master (Stop relay)")
+            setRelayProgress("Relay dihentikan Master — tahap jalan BLOCKED, sesi/API utuh.", running = false)
+            throw e
+        } catch (e: Exception) {
+            transitionTicket(indukId, TicketState.BLOCKED, "relay error: ${e.message?.take(140)}")
+            postSystemMessage(channelId, "Relay berhenti jujur karena error: ${e.message?.take(200)}, induk BLOCKED.")
+            setRelayProgress("Relay berhenti karena error, induk BLOCKED.", running = false)
+        } finally {
+            relayActiveChildId = null
+            if (_state.value.relayRunning) {
+                _state.value = _state.value.copy(relayRunning = false)
+            }
+        }
+    }
+
+    private suspend fun askMandorDecision(
+        channelId: String, mandor: Agent, step: Int, total: Int,
+        worker: Agent, doneWhen: String, resultText: String, rev: Int,
+    ): RelayDecision? {
+        val prompt = """
+            Hasil tahap $step/$total dari @${worker.name} (revisi $rev/2) balik kepadamu sebagai mandor.
+            Selesai bila: $doneWhen
+            Hasil: ${resultText.take(1800)}
+            Nilai hasil itu. Balas HANYA satu tag persis, tanpa teks lain:
+            [[PUTUSAN: LANJUT]] bila memenuhi kriteria, atau
+            [[PUTUSAN: REVISI | catatan perbaikan konkret]] bila perlu diperbaiki agen sama, atau
+            [[PUTUSAN: GAGAL | alasan]] bila tidak bisa dilanjutkan.
+        """.trimIndent()
+        var outcome = dispatchRelayAgent(channelId, mandor, prompt, null)
+        var decision = outcomeText(outcome)?.let { parseRelayDecision(it) }
+        if (decision == null && !relayStopRequested) {
+            outcome = dispatchRelayAgent(
+                channelId, mandor,
+                "Format putusan tadi tidak valid. Balas HANYA satu tag: [[PUTUSAN: LANJUT]] atau " +
+                    "[[PUTUSAN: REVISI | catatan]] atau [[PUTUSAN: GAGAL | alasan]].",
+                null,
+            )
+            decision = outcomeText(outcome)?.let { parseRelayDecision(it) }
+        }
+        return decision?.takeIf { it.kind in setOf("LANJUT", "REVISI", "GAGAL") }
+    }
+
+    private suspend fun askMandorRecovery(
+        channelId: String, mandor: Agent, step: Int, total: Int,
+        worker: Agent, error: String, retry: Int, ganti: Int, teamList: String,
+    ): RelayDecision? {
+        val prompt = """
+            Tahap $step/$total @${worker.name} BLOCKED gagal/expired: ${error.take(300)}
+            Kamu mandor, putuskan. Retry terpakai $retry/1, ganti agen terpakai $ganti/1. Tim: $teamList
+            Balas HANYA satu tag persis:
+            [[PUTUSAN: RETRY]] coba lagi agen sama, atau
+            [[PUTUSAN: GANTI | @NamaAgen]] ganti agen, atau
+            [[PUTUSAN: BERHENTI | alasan]] berhenti dan lapor ke Master.
+        """.trimIndent()
+        var outcome = dispatchRelayAgent(channelId, mandor, prompt, null)
+        var decision = outcomeText(outcome)?.let { parseRelayDecision(it) }
+        if (decision == null && !relayStopRequested) {
+            outcome = dispatchRelayAgent(
+                channelId, mandor,
+                "Format putusan tadi tidak valid. Balas HANYA: [[PUTUSAN: RETRY]] atau " +
+                    "[[PUTUSAN: GANTI | @NamaAgen]] atau [[PUTUSAN: BERHENTI | alasan]].",
+                null,
+            )
+            decision = outcomeText(outcome)?.let { parseRelayDecision(it) }
+        }
+        return decision?.takeIf { it.kind in setOf("RETRY", "GANTI", "BERHENTI") }
     }
 
     private fun dispatchToAgents(roomId: String, userMessage: String, agentIds: List<String>) {

@@ -278,6 +278,30 @@ fun OfficeScreen(
                     }
                 }
 
+                // v1.7.7 kartu progres Relay Mandor + tombol Stop.
+                state.relayProgress?.let { progress ->
+                    Card(
+                        colors = translucentCardColors(MaterialTheme.colorScheme.secondaryContainer),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = progress,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (state.relayRunning) {
+                                Button(onClick = { viewModel.stopRelay() }) {
+                                    Text("Stop relay")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 state.notice?.let { Text(it) }
 
                 state.error?.let { err ->
