@@ -286,6 +286,7 @@ class WebViewAgentAdapter(
                         java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
                     }
                     val baselineBodyLen = state.optInt("bodyTextLen", 0)
+                    val baselineMessageCount = state.optInt("messageCount", 0)
                     // Pre-flight auth (read-only): login CTA / captcha
                     // with no composer = needs_login, fail fast, no wipe.
                     if ((state.optBoolean("hasLoginCta", false) ||
@@ -389,6 +390,9 @@ class WebViewAgentAdapter(
                         var lastReplySource = "none"
                         var lastHasAck = false
                         var lastStaleReason = "-"
+                        var lastBodyDelta = 0
+                        var lastAnchorCount = 0
+                        var lastTextLenSeen = 0
                         var lastText = ""
                         var stableSince = 0L
                         while (System.currentTimeMillis() < streamDeadline) {
@@ -410,6 +414,23 @@ class WebViewAgentAdapter(
                             if (reply.isBlank()) {
                                 val lt = poll.optString("lastText", "").trim()
                                 if (lt.contains("[ACK:$marker]")) {
+                                    reply = cleanReply(lt, marker)
+                                } else if (
+                                    // v1.7.6-fix2 Carbon structural rule:
+                                    // anchor bubble exists, a NEW assistant
+                                    // node appeared after baseline, hash is
+                                    // new and text substantive -> fresh
+                                    // even without ACK (grey muse.ai
+                                    // bubble may not match reply selectors).
+                                    lt.length >= MIN_FRESH_REPLY_CHARS &&
+                                    poll.optBoolean("anchorFound", false) &&
+                                    poll.optInt("messageCount", 0) > baselineMessageCount &&
+                                    lt.lowercase().replace(Regex("\\s+"), " ").trim()
+                                        .hashCode() !in baselineHashes &&
+                                    lt.lowercase().replace(Regex("\\s+"), " ").trim()
+                                        .hashCode() !in acceptedHashes &&
+                                    !lt.contains("[REQ:$marker]")
+                                ) {
                                     reply = cleanReply(lt, marker)
                                 }
                             }
@@ -457,6 +478,9 @@ class WebViewAgentAdapter(
                             if (hasAck && reply.length < MIN_ACK_REPLY_CHARS) reply = ""
                             val streaming = poll.optBoolean("streaming", false)
                             val bodyDelta = poll.optInt("bodyTextLen", 0) - baselineBodyLen
+                            lastBodyDelta = bodyDelta
+                            lastAnchorCount = poll.optInt("anchorCount", 0)
+                            lastTextLenSeen = poll.optInt("lastTextLen", 0)
                             val progressLen = maxOf(reply.length, bodyDelta)
                             if (progressLen > lastProgressLen) {
                                 lastProgressLen = progressLen
@@ -473,7 +497,11 @@ class WebViewAgentAdapter(
                                 if (!reloadedOnce) {
                                     reloadedOnce = true
                                     streamEmptyRetried = true
-                                    loadAndWait(webView, targetUrl)
+                                    // v1.7.6-fix2: reload the CURRENT
+                                    // thread URL, never the root —
+                                    // root shows Main chat and loses
+                                    // the reply thread (Planner bug).
+                                    loadAndWait(webView, currentUrl(webView) ?: targetUrl)
                                     continue
                                 } else if (streamElapsed > 100_000L) {
                                     return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (stream-empty) [telemetri streamMs=$streamElapsed polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$streaming bodyDelta=$bodyDelta anchorCount=${poll.optInt("anchorCount", 0)} lastTextLen=${poll.optInt("lastTextLen", 0)} reloadSekali=1]")
@@ -488,7 +516,7 @@ class WebViewAgentAdapter(
                             ) {
                                 if (!reloadedOnce) {
                                     reloadedOnce = true
-                                    loadAndWait(webView, targetUrl)
+                                    loadAndWait(webView, currentUrl(webView) ?: targetUrl)
                                     lastProgressAt = System.currentTimeMillis()
                                     continue
                                 } else if (reply.length < 200) {
@@ -526,7 +554,7 @@ class WebViewAgentAdapter(
                         }
                         // Stream cap hit. Prompt is already in DOM, so a
                         // resend would duplicate it: fail closed instead.
-                        return@withHeadlessWebView fail(startedMillis, "stale_reply: balasan segar tidak terbukti (ACK/hash/panjang gagal) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming sumber=$lastReplySource ack=$lastHasAck alasan=$lastStaleReason kode=${if (lastReplySource == "none") "TIMEOUT_NO_BUBBLE_AFTER_ANCHOR" else "TIMEOUT_GUARD_UNVERIFIED"} promptDobel=0]")
+                        return@withHeadlessWebView fail(startedMillis, "stale_reply: balasan segar tidak terbukti (ACK/hash/panjang gagal) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming sumber=$lastReplySource ack=$lastHasAck alasan=$lastStaleReason kode=${if (lastReplySource == "none") "TIMEOUT_NO_BUBBLE_AFTER_ANCHOR" else "TIMEOUT_GUARD_UNVERIFIED"} bodyDelta=$lastBodyDelta anchorCount=$lastAnchorCount lastTextLen=$lastTextLenSeen promptDobel=0]")
                     }
                     @Suppress("UNREACHABLE_CODE")
                     fail(startedMillis, "timeout")
@@ -598,6 +626,11 @@ class WebViewAgentAdapter(
                 onFinished?.invoke()
                 return true
             }
+        }
+
+    private suspend fun currentUrl(webView: WebView): String? =
+        withContext(Dispatchers.Main) {
+            webView.url?.takeIf { it.startsWith("http") }
         }
 
     private suspend fun loadAndWait(webView: WebView, targetUrl: String) {
