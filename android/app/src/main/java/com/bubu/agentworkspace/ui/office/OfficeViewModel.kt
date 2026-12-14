@@ -1271,7 +1271,10 @@ class OfficeViewModel @Inject constructor(
             )
             val isChatOrRelay = t.description.contains("[tiket]") ||
                 t.description.contains("[RELAY")
-            if (nonTerminal && isChatOrRelay &&
+            // CLAIMED/IN_PROGRESS lama apa pun = expired, jangan menggantung;
+            // OPEN hanya tiket chat/relay (tugas manual Master tidak disentuh).
+            val expiredKind = t.state != TicketState.OPEN.name || isChatOrRelay
+            if (nonTerminal && expiredKind &&
                 now - t.updatedAtMillis > 6 * 60_000L &&
                 relayJob?.isActive != true
             ) {
@@ -1667,19 +1670,20 @@ class OfficeViewModel @Inject constructor(
         val prompt = """
             Hasil tahap $step/$total dari @${worker.name} (revisi $rev/2) balik kepadamu sebagai mandor.
             Selesai bila: $doneWhen
-            Hasil: ${resultText.take(1800)}
-            Nilai hasil itu. Balas HANYA satu tag persis, tanpa teks lain:
-            [[PUTUSAN: LANJUT]] bila memenuhi kriteria, atau
-            [[PUTUSAN: REVISI | catatan perbaikan konkret]] bila perlu diperbaiki agen sama, atau
-            [[PUTUSAN: GAGAL | alasan]] bila tidak bisa dilanjutkan.
+            Hasil: ${resultText.take(700)}
+            Nilai hasil itu. Balas satu tag persis di awal, lalu satu kalimat alasan singkat sesudahnya:
+            [[PUTUSAN: LANJUT]] hasil memenuhi kriteria tahap ini, atau
+            [[PUTUSAN: REVISI | catatan perbaikan konkret]] perlu diperbaiki agen sama, atau
+            [[PUTUSAN: GAGAL | alasan]] tidak bisa dilanjutkan.
         """.trimIndent()
         var outcome = dispatchRelayAgent(channelId, mandor, prompt, null)
         var decision = outcomeText(outcome)?.let { parseRelayDecision(it) }
         if (decision == null && !relayStopRequested) {
             outcome = dispatchRelayAgent(
                 channelId, mandor,
-                "Format putusan tadi tidak valid. Balas HANYA satu tag: [[PUTUSAN: LANJUT]] atau " +
-                    "[[PUTUSAN: REVISI | catatan]] atau [[PUTUSAN: GAGAL | alasan]].",
+                "Putusanmu belum terbaca sistem. Balas lagi satu tag di awal plus satu kalimat alasan: " +
+                    "[[PUTUSAN: LANJUT]] hasil memenuhi kriteria, atau [[PUTUSAN: REVISI | catatan]] " +
+                    "perlu diperbaiki, atau [[PUTUSAN: GAGAL | alasan]] berhenti.",
                 null,
             )
             decision = outcomeText(outcome)?.let { parseRelayDecision(it) }
@@ -1694,9 +1698,9 @@ class OfficeViewModel @Inject constructor(
         val prompt = """
             Tahap $step/$total @${worker.name} BLOCKED gagal/expired: ${error.take(300)}
             Kamu mandor, putuskan. Retry terpakai $retry/1, ganti agen terpakai $ganti/1. Tim: $teamList
-            Balas HANYA satu tag persis:
+            Balas satu tag persis di awal, lalu satu kalimat alasan singkat:
             [[PUTUSAN: RETRY]] coba lagi agen sama, atau
-            [[PUTUSAN: GANTI | @NamaAgen]] ganti agen, atau
+            [[PUTUSAN: GANTI | @NamaAgen]] ganti agen pekerja, atau
             [[PUTUSAN: BERHENTI | alasan]] berhenti dan lapor ke Master.
         """.trimIndent()
         var outcome = dispatchRelayAgent(channelId, mandor, prompt, null)
@@ -1704,8 +1708,9 @@ class OfficeViewModel @Inject constructor(
         if (decision == null && !relayStopRequested) {
             outcome = dispatchRelayAgent(
                 channelId, mandor,
-                "Format putusan tadi tidak valid. Balas HANYA: [[PUTUSAN: RETRY]] atau " +
-                    "[[PUTUSAN: GANTI | @NamaAgen]] atau [[PUTUSAN: BERHENTI | alasan]].",
+                "Putusanmu belum terbaca sistem. Balas lagi satu tag di awal plus satu kalimat alasan: " +
+                    "[[PUTUSAN: RETRY]] coba lagi, atau [[PUTUSAN: GANTI | @NamaAgen]] ganti agen, " +
+                    "atau [[PUTUSAN: BERHENTI | alasan]] berhenti.",
                 null,
             )
             decision = outcomeText(outcome)?.let { parseRelayDecision(it) }
