@@ -78,6 +78,9 @@ class WebViewSessionManager @Inject constructor(
         val isPaused: Boolean = false,
         val chatUrl: String = Provider.MUSE_WEB.defaultEndpoint(),
         val lastVerifiedAtMillis: Long? = null,
+        // v1.7.13 Carbon low: explicit one-shot thread rotation,
+        // per agent, default off so other WebView agents never move.
+        val rotateThreadOnce: Boolean = false,
     ) {
         val effectiveStatus: WebSessionStatus
             get() = if (isPaused) WebSessionStatus.PAUSED else status
@@ -136,8 +139,48 @@ class WebViewSessionManager @Inject constructor(
     fun sessionFor(agentId: String, fallbackUrl: String? = null): WebAccountSession {
         val url = normalizeUrl(fallbackUrl)
         return _sessions.value[agentId]?.let { existing ->
-            if (!fallbackUrl.isNullOrBlank() && existing.chatUrl != url) existing.copy(chatUrl = url) else existing
+            when {
+                fallbackUrl.isNullOrBlank() -> existing
+                // v1.7.13: a pinned thread URL wins over the bare
+                // root fallback; root must not unpin a rotated thread.
+                isThreadUrl(existing.chatUrl) && isBareChatRoot(url) -> existing
+                existing.chatUrl != url -> existing.copy(chatUrl = url)
+                else -> existing
+            }
         } ?: WebAccountSession(agentId = agentId, chatUrl = url)
+    }
+
+    /** Bare chat root, e.g. https://muse.ai/chat (Main chat). */
+    fun isBareChatRoot(url: String?): Boolean {
+        val path = runCatching { java.net.URI(normalizeUrl(url)).path.orEmpty() }.getOrDefault("")
+        return path.trimEnd('/') == "/chat" || path.isBlank() || path == "/"
+    }
+
+    /** Thread-specific chat URL: /chat/<id> or /chat?thread=... */
+    fun isThreadUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val uri = runCatching { java.net.URI(normalizeUrl(url)) }.getOrNull() ?: return false
+        val path = uri.path.orEmpty().trimEnd('/')
+        if (path.startsWith("/chat/") && path.length > "/chat/".length) return true
+        val q = uri.query.orEmpty()
+        return path == "/chat" && (q.contains("thread=") || q.contains("chat=") || q.contains("id="))
+    }
+
+    fun isRotatePending(agentId: String): Boolean =
+        _sessions.value[agentId]?.rotateThreadOnce == true
+
+    /** Arm one-shot rotation for exactly this agent. Session intact. */
+    fun setRotateThreadOnce(agentId: String, armed: Boolean) {
+        val current = sessionFor(agentId)
+        updateAndPersistSession(current.copy(rotateThreadOnce = armed))
+    }
+
+    /** Pin the rotated thread URL and clear the one-shot flag. */
+    fun pinChatUrl(agentId: String, url: String) {
+        val current = sessionFor(agentId)
+        updateAndPersistSession(
+            current.copy(chatUrl = normalizeUrl(url), rotateThreadOnce = false),
+        )
     }
 
     fun mutexForAgent(agentId: String): Mutex =
@@ -216,11 +259,16 @@ class WebViewSessionManager @Inject constructor(
         // Mark LOGGED_IN on explicit user confirmation (supports both HTTP-cookie and
         // localStorage/IndexedDB auth inside ProfileStore; runtime login-wall detection
         // automatically transitions to SESSION_EXPIRED if auth expires).
+        // v1.7.13: if the user ended on a thread-specific URL
+        // (e.g. clicked New Chat in the dialog), pin THAT thread
+        // and clear rotation; otherwise keep the target as before.
+        val loadedThread = currentLoadedUrl?.takeIf { isThreadUrl(it) }
         val updated = prev.copy(
             status = WebSessionStatus.LOGGED_IN,
             isPaused = false,
-            chatUrl = cleanTarget,
+            chatUrl = loadedThread?.let { normalizeUrl(it) } ?: cleanTarget,
             lastVerifiedAtMillis = now,
+            rotateThreadOnce = if (loadedThread != null) false else prev.rotateThreadOnce,
         )
         updateAndPersistSession(updated)
         recordWebSuccess(agentId)
@@ -588,6 +636,7 @@ class WebViewSessionManager @Inject constructor(
                 .put("status", session.status.name)
                 .put("isPaused", session.isPaused)
                 .put("chatUrl", session.chatUrl)
+                .put("rotateThreadOnce", session.rotateThreadOnce)
                 .put("lastVerifiedAtMillis", session.lastVerifiedAtMillis ?: JSONObject.NULL)
             file.writeText(json.toString())
         }
@@ -612,6 +661,7 @@ class WebViewSessionManager @Inject constructor(
                         status = status,
                         isPaused = obj.optBoolean("isPaused", false),
                         chatUrl = normalizeUrl(obj.optString("chatUrl")),
+                        rotateThreadOnce = obj.optBoolean("rotateThreadOnce", false),
                         lastVerifiedAtMillis = lastAt,
                     )
                 }

@@ -294,6 +294,7 @@ class DashboardViewModel @Inject constructor(
         isModerator: Boolean,
         canSelfApprove: Boolean,
         openLoginNow: Boolean = false,
+        rotateThreadOnce: Boolean = false,
     ) {
         val trimmedName = name.trim()
         val trimmedId = emailOrId.trim()
@@ -303,6 +304,10 @@ class DashboardViewModel @Inject constructor(
         }
         viewModelScope.launch {
             val old = agentDao.byId(existingId) ?: return@launch
+            // v1.7.13: arm one-shot rotation for this agent only.
+            if (rotateThreadOnce && provider.isWebBased) {
+                webViewSessionManager.setRotateThreadOnce(existingId, true)
+            }
             val isWeb = provider.isWebBased
             val cleanNewKey = newApiKey.trim()
             if (!isWeb && cleanNewKey.isNotEmpty()) {

@@ -114,9 +114,10 @@ class WebViewAgentAdapter(
             return false
         }
         return try {
+            val pingTarget = sessionManager.sessionFor(agentId, chatUrl).chatUrl
             val ok = withTimeoutOrNull(25_000L) {
                 sessionManager.withHeadlessWebView(agentId) { webView ->
-                    ensureChatPageLoaded(webView, chatUrl)
+                    ensureChatPageLoaded(webView, pingTarget)
                     var state = evalJson(webView, buildInspectJs("PING"))
                     var waited = 0L
                     while (!state.optBoolean("hasComposer", false) &&
@@ -222,7 +223,23 @@ class WebViewAgentAdapter(
             val lastTelemetry = java.util.concurrent.atomic.AtomicReference("phase=START")
             val timedResult = withTimeoutOrNull(timeoutMillis) {
                 sessionManager.withHeadlessWebView(agentId) { webView ->
-                    ensureChatPageLoaded(webView, targetUrl)
+                    // v1.7.13 Carbon low: explicit one-shot rotation
+                    // for this agent only. Fail fast instead of
+                    // sending into the giant old thread.
+                    var effectiveTarget = targetUrl
+                    if (sessionManager.isRotatePending(agentId)) {
+                        lastTelemetry.set("phase=ROTATE:NEW_THREAD elapsedMs=${System.currentTimeMillis() - startedMillis}")
+                        val rotated = rotateToNewThread(webView, targetUrl)
+                        if (rotated == null) {
+                            return@withHeadlessWebView fail(
+                                startedMillis,
+                                "rotation_new_thread_failed [telemetri ${lastTelemetry.get()} $lastRotationTelemetry]",
+                            )
+                        }
+                        effectiveTarget = rotated
+                        sessionManager.pinChatUrl(agentId, rotated)
+                    }
+                    ensureChatPageLoaded(webView, effectiveTarget)
 
                     // 1. Classify the page; wait briefly for SPA hydration
                     //    while the baseline (message count/last text) settles.
@@ -584,6 +601,10 @@ class WebViewAgentAdapter(
                                 // indicator never clears (observed on
                                 // some sessions: false stream timeouts).
                                 if ((!streaming && stableFor >= STABLE_MILLIS) || stableFor >= 10_000L) {
+                                    // v1.7.13: pin the live thread URL
+                                    // so the next turn stays here.
+                                    currentUrl(webView)?.takeIf { sessionManager.isThreadUrl(it) }
+                                        ?.let { sessionManager.pinChatUrl(agentId, it) }
                                     val elapsed = System.currentTimeMillis() - startedMillis
                                     lastSuccessMillis[agentId] = elapsed
                                     acceptedHashes.add(
@@ -679,6 +700,89 @@ class WebViewAgentAdapter(
             }
         }
 
+
+    @Volatile private var lastRotationTelemetry: String = "rotate=none"
+
+    /**
+     * v1.7.13 Carbon low: create a NEW chat thread via the page's
+     * own New Chat control (route never guessed), verify the URL
+     * became thread-specific (or an empty composer at root), and
+     * return it. Old thread/session/cookies are never deleted.
+     * Returns null on failure; caller fails fast, no prompt sent.
+     */
+    private suspend fun rotateToNewThread(webView: WebView, targetUrl: String): String? {
+        val oldUrl = currentUrl(webView).orEmpty()
+        withContext(Dispatchers.Main) { runCatching { webView.stopLoading() } }
+        if (oldUrl.isBlank() || oldUrl == "about:blank") {
+            loadAndWait(webView, targetUrl)
+        }
+        val probe = evalJson(webView, buildNewChatClickJs())
+        if (probe.optBoolean("evalTimeout", false)) {
+            lastRotationTelemetry = "rotate=probe_eval_timeout oldUrl=$oldUrl"
+            return null
+        }
+        val clicked = probe.optBoolean("clicked", false)
+        val label = probe.optString("label", "").take(60)
+        val candidates = probe.optString("candidates", "").take(200)
+        if (!clicked) {
+            lastRotationTelemetry = "rotate=no_new_chat_control candidates=$candidates oldUrl=$oldUrl"
+            return null
+        }
+        // Wait for SPA pushState to a thread-specific URL.
+        var waited = 0L
+        while (waited < 15_000L) {
+            delay(700L); waited += 700L
+            val now = currentUrl(webView).orEmpty()
+            if (sessionManager.isThreadUrl(now) && now != oldUrl) {
+                lastRotationTelemetry = "rotate=ok label=$label newUrl=$now waitedMs=$waited"
+                return now
+            }
+        }
+        // Some UIs open an empty composer at root first; accept only
+        // if the page is provably empty (Main chat has many nodes).
+        val state = evalJson(webView, buildInspectJs("ROTATE"))
+        val now = currentUrl(webView).orEmpty()
+        if (!state.optBoolean("evalTimeout", false) &&
+            state.optBoolean("hasComposer", false) &&
+            state.optInt("messageCount", -1) == 0
+        ) {
+            lastRotationTelemetry = "rotate=ok_empty_root label=$label url=$now"
+            return now.ifBlank { targetUrl }
+        }
+        lastRotationTelemetry =
+            "rotate=url_not_thread label=$label url=$now msgCount=${state.optInt("messageCount", -1)} oldUrl=$oldUrl"
+        return null
+    }
+
+    private fun buildNewChatClickJs(): String = """
+        (() => {
+          const els = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+          const info = els.map(el => {
+            const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            const aria = el.getAttribute('aria-label') || '';
+            const title = el.getAttribute('title') || '';
+            const href = el.getAttribute('href') || '';
+            const r = el.getBoundingClientRect();
+            const visible = r.width > 0 && r.height > 0;
+            return { el, text, aria, title, href, visible,
+                     hay: (text + ' ' + aria + ' ' + title + ' ' + href).toLowerCase() };
+          });
+          const strong = /(new chat|chat baru|new thread|thread baru|new conversation|percakapan baru|mulai chat|buat chat)/;
+          const hrefNew = /(\/chat\/new|new[-_]?chat|new[-_]?thread)/;
+          let pick = info.find(i => i.visible && strong.test(i.hay))
+                  || info.find(i => i.visible && hrefNew.test(i.href.toLowerCase()))
+                  || info.find(i => i.visible && (i.text === '+' || i.aria === '+'));
+          const candidates = info.filter(i => i.visible && /(new|chat|thread|baru|\+)/.test(i.hay))
+            .slice(0, 12).map(i => (i.text || i.aria || i.title || i.href).slice(0, 40)).join('|');
+          if (!pick) return JSON.stringify({ clicked: false, candidates, url: location.href });
+          pick.el.scrollIntoView({ block: 'center' });
+          pick.el.click();
+          return JSON.stringify({ clicked: true,
+            label: (pick.text || pick.aria || pick.title || pick.href).slice(0, 60),
+            candidates, url: location.href });
+        })()
+    """.trimIndent()
+
     private suspend fun currentUrl(webView: WebView): String? =
         withContext(Dispatchers.Main) {
             webView.url?.takeIf { it.startsWith("http") }
@@ -702,7 +806,14 @@ class WebViewAgentAdapter(
     private suspend fun ensureChatPageLoaded(webView: WebView, targetUrl: String) {
         val alreadyOnTarget = withContext(Dispatchers.Main) {
             val current = webView.url.orEmpty()
-            current.startsWith(targetUrl.substringBefore('?')) && current.isNotBlank()
+            // v1.7.13: bare root matches ONLY bare root (a thread
+            // URL startsWith root but is the old giant thread);
+            // a pinned thread target allows query/subpath suffix.
+            if (sessionManager.isBareChatRoot(targetUrl)) {
+                sessionManager.isBareChatRoot(current) && current.isNotBlank()
+            } else {
+                current.startsWith(targetUrl.substringBefore('?')) && current.isNotBlank()
+            }
         }
         if (alreadyOnTarget) {
             delay(250L)

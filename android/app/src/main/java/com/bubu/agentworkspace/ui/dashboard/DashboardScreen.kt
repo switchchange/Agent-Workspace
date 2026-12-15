@@ -313,6 +313,7 @@ fun DashboardScreen(
                     isModerator = form.isModerator,
                     canSelfApprove = form.canSelfApprove,
                     openLoginNow = form.openLoginNow,
+                    rotateThreadOnce = form.rotateThreadOnce,
                 )
                 agentToEdit = null
             },
@@ -609,6 +610,7 @@ private data class AgentFormData(
     val isModerator: Boolean,
     val canSelfApprove: Boolean,
     val openLoginNow: Boolean,
+    val rotateThreadOnce: Boolean = false,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -632,6 +634,9 @@ private fun AgentFormDialog(
     var isModerator by remember { mutableStateOf(existing?.isModerator ?: false) }
     var canSelfApprove by remember { mutableStateOf(existing?.canSelfApprove ?: false) }
     var openLoginNow by remember(provider) { mutableStateOf(provider.isWebBased && existing?.webSessionStatus != WebSessionStatus.LOGGED_IN) }
+    // v1.7.13: one-shot new-thread rotation, armed only when the
+    // user ticks it for this agent; default off for every agent.
+    var rotateThreadOnce by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -690,6 +695,14 @@ private fun AgentFormDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = rotateThreadOnce, onCheckedChange = { rotateThreadOnce = it })
+                        Text(
+                            if (isIndonesian) "Rotasi thread chat baru sekali (turn berikutnya, sesi & thread lama utuh)"
+                            else "Rotate to a new chat thread once (next turn, session & old thread kept)",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = openLoginNow, onCheckedChange = { openLoginNow = it })
                         Text(
@@ -806,6 +819,7 @@ private fun AgentFormDialog(
                             isModerator = isModerator,
                             canSelfApprove = canSelfApprove,
                             openLoginNow = openLoginNow,
+                            rotateThreadOnce = rotateThreadOnce,
                         ),
                     )
                 },

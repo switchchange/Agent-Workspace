@@ -1,10 +1,12 @@
 package com.bubu.agentworkspace.ui.webview
 
 import android.graphics.Bitmap
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -134,14 +137,27 @@ fun WebLoginDialog(
                 if (isLoading) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
+                // v1.7.13 Carbon low: clip the WebView surface to
+                // its box so a hung pooled renderer cannot paint
+                // over the whole dialog (white-screen bug).
+                Box(modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                 AndroidView(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         // Mount this agent's own pooled WebView when idle
                         // so Master fixes the real page; same isolated
                         // profile either way.
                         val (obtained, pooled) = sessionManager.obtainInteractiveWebView(agentId)
                         webViewPooled = pooled
+                        // v1.7.13: reset pooled offscreen properties
+                        // before mount; stop a hung giant-thread load
+                        // when rotation is pending (cookies untouched).
+                        (obtained.parent as? ViewGroup)?.removeView(obtained)
+                        obtained.alpha = 1f
+                        obtained.visibility = View.VISIBLE
+                        if (sessionManager.isRotatePending(agentId)) {
+                            runCatching { obtained.stopLoading() }
+                        }
                         obtained.apply {
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -172,6 +188,7 @@ fun WebLoginDialog(
                         }
                     },
                 )
+                }
             }
         }
     }
