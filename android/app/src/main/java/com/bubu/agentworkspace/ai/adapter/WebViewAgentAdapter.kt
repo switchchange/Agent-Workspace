@@ -50,11 +50,11 @@ class WebViewAgentAdapter(
 ) : AgentAdapter {
 
     companion object {
-        const val DEFAULT_TIMEOUT_MILLIS = 300_000L
+        const val DEFAULT_TIMEOUT_MILLIS = 260_000L // v1.7.10 Carbon low: outer watchdog, internal budget < outer
         private const val PAGE_LOAD_TIMEOUT_MILLIS = 25_000L
         private const val POLL_INTERVAL_MILLIS = 800L
-        private const val ACK_TIMEOUT_MILLIS = 20_000L
-        private const val STREAM_HARD_CAP_MILLIS = 210_000L // v1.7.5 Carbon hard cap
+        private const val ACK_TIMEOUT_MILLIS = 18_000L // v1.7.10
+        private const val STREAM_HARD_CAP_MILLIS = 160_000L // v1.7.10 Carbon low: stream total incl reload
         private const val FIRST_TOKEN_MILLIS = 45_000L
         private const val STALL_MILLIS = 30_000L
         private const val STABLE_MILLIS = 2_500L
@@ -74,13 +74,13 @@ class WebViewAgentAdapter(
     }
 
     private fun adaptiveAckMillis(): Long =
-        lastAckMillis[agentId]?.let { (it * 2).coerceIn(ACK_TIMEOUT_MILLIS, 45_000L) }
+        lastAckMillis[agentId]?.let { (it * 2).coerceIn(ACK_TIMEOUT_MILLIS, 18_000L) }
             ?: ACK_TIMEOUT_MILLIS
 
     private fun adaptiveStreamCapMillis(): Long =
         // v1.7.5: hard cap 210s; stall/first-token timers cut dead
         // streams early, active long replies (Riset/QA) may finish.
-        lastSuccessMillis[agentId]?.let { (it * 3 / 2).coerceIn(150_000L, STREAM_HARD_CAP_MILLIS) }
+        lastSuccessMillis[agentId]?.let { (it * 3 / 2).coerceIn(120_000L, STREAM_HARD_CAP_MILLIS) }
             ?: STREAM_HARD_CAP_MILLIS
 
     val isPaused: Boolean
@@ -217,12 +217,16 @@ class WebViewAgentAdapter(
             if (useFallbackSwap) {
                 sessionManager.restoreFallbackCookiesIfNeeded(agentId, targetUrl)
             }
+            // v1.7.10 Carbon low: telemetri terakhir di luar
+            // withTimeoutOrNull agar outer timeout tidak menghapus bukti.
+            val lastTelemetry = java.util.concurrent.atomic.AtomicReference("phase=START")
             val timedResult = withTimeoutOrNull(timeoutMillis) {
                 sessionManager.withHeadlessWebView(agentId) { webView ->
                     ensureChatPageLoaded(webView, targetUrl)
 
                     // 1. Classify the page; wait briefly for SPA hydration
                     //    while the baseline (message count/last text) settles.
+                    lastTelemetry.set("phase=HYDRATE elapsedMs=${System.currentTimeMillis() - startedMillis}")
                     var state = evalJson(webView, buildInspectJs(marker))
                     var stableBaseline = 0
                     var baselineKey = ""
@@ -323,6 +327,7 @@ class WebViewAgentAdapter(
                             delay(POLL_INTERVAL_MILLIS)
                             ackPolls++
                             val poll = evalJson(webView, buildInspectJs(marker))
+                            lastTelemetry.set("phase=ACK_$attempt elapsedMs=${System.currentTimeMillis() - startedMillis} anchorCount=${poll.optInt("anchorCount", 0)} composerLen=${poll.optInt("composerLen", 0)} composerMarker=${poll.optBoolean("composerHasMarker", false)} sendDisabled=${poll.optBoolean("sendDisabled", true)} msgCount=${poll.optInt("messageCount", 0)} bodyLen=${poll.optInt("bodyTextLen", 0)} url=${poll.optString("url", "").take(90)}")
                             if (poll.optBoolean("isAuthWall", false)) {
                                 sessionManager.markNeedsLogin(agentId)
                                 return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
@@ -367,14 +372,18 @@ class WebViewAgentAdapter(
                                 break
                             }
                         }
-                        if (!acked && !anchorSeen && attempt < 2) {
-                            // Bubble never entered DOM: safe to resend once.
+                        if (!acked && !anchorSeen && attempt < 2 && anchorInComposer) {
+                            // v1.7.10: resend hanya bila marker masih
+                            // di composer (belum terkirim). Composer
+                            // kosong = sudah terkirim, jangan dobel.
                             submitted = false
                             continue
                         }
-                        if (!acked && !anchorSeen) {
-                            return@withHeadlessWebView fail(startedMillis, "webview_reply_not_verified_timeout (ack) [telemetri ackMs=${System.currentTimeMillis() - ackStarted} polls=$ackPolls maxReplyLen=$ackMaxReplyLen anchor=$anchorSeen anchorInComposer=$anchorInComposer sendRetries=$sendRetries]")
+                        if (!acked && !anchorSeen && anchorInComposer) {
+                            return@withHeadlessWebView fail(startedMillis, "webview_submit_stuck [telemetri ackMs=${System.currentTimeMillis() - ackStarted} polls=$ackPolls maxReplyLen=$ackMaxReplyLen anchor=$anchorSeen anchorInComposer=$anchorInComposer sendRetries=$sendRetries ${lastTelemetry.get()}]")
                         }
+                        // !acked && !anchorSeen && !anchorInComposer:
+                        // prompt sudah keluar composer -> fase stream.
                         // Phase 2: streaming, 800ms poll, 120s hard cap,
                         // done = stable 2.5s + generating indicator gone.
                         val streamStarted = System.currentTimeMillis()
@@ -403,7 +412,8 @@ class WebViewAgentAdapter(
                         while (System.currentTimeMillis() < streamDeadline) {
                             delay(POLL_INTERVAL_MILLIS)
                             streamPolls++
-                            val poll = evalJson(webView, buildInspectJs(marker))
+                            val poll = evalJson(webView, buildInspectJs(marker, scroll = streamPolls % 4 == 0))
+                            lastTelemetry.set("phase=STREAM elapsedMs=${System.currentTimeMillis() - startedMillis} streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls anchorCount=${poll.optInt("anchorCount", 0)} composerLen=${poll.optInt("composerLen", 0)} composerMarker=${poll.optBoolean("composerHasMarker", false)} sendDisabled=${poll.optBoolean("sendDisabled", true)} msgCount=${poll.optInt("messageCount", 0)} bodyDelta=${poll.optInt("bodyTextLen", 0) - baselineBodyLen} url=${poll.optString("url", "").take(90)}")
                             if (poll.optBoolean("isAuthWall", false)) {
                                 sessionManager.markNeedsLogin(agentId)
                                 return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
@@ -593,7 +603,7 @@ class WebViewAgentAdapter(
 
             val elapsed = System.currentTimeMillis() - startedMillis
             val result = timedResult
-                ?: AdapterResult(ok = false, responseMillis = elapsed, error = "webview_reply_not_verified_timeout")
+                ?: AdapterResult(ok = false, responseMillis = elapsed, error = "webview_reply_not_verified_timeout [telemetri ${lastTelemetry.get()}]")
             if (result.ok) {
                 sessionManager.recordWebSuccess(agentId)
                 usageRecorder.record(
@@ -724,12 +734,13 @@ class WebViewAgentAdapter(
      * bubble). Reply: first assistant node after the anchor in DOM
      * order that does not contain the anchor/marker prompt itself.
      */
-    private fun buildInspectJs(marker: String): String {
+    private fun buildInspectJs(marker: String, scroll: Boolean = false): String {
         val markerJson = JSONObject.quote(marker)
         return """
         (function() {
           try {
             var marker = $markerJson;
+            var doScroll = ${if (scroll) "true" else "false"};
             var href = (window.location && window.location.href || '');
             var lower = href.toLowerCase();
             var composer = document.querySelector(
@@ -778,27 +789,27 @@ class WebViewAgentAdapter(
               return 0;
             });
             var nodes = nodeSet;
-            // v1.7.6: scroll chat to bottom so the virtualized
-            // list mounts the newest turn before we inspect.
+            // v1.7.10 Carbon low: auto-scroll HANYA fase stream
+            // tiap 4 poll, satu container chat saja, tanpa
+            // scrollIntoView/scroll-semua (layout thrashing +
+            // virtualizer unmount anchor di v1.7.9).
             try {
-              window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
-              // v1.7.9: scroll EVERY scrollable element to bottom,
-              // not only main/[class*=scroll]: the chat list is a
-              // virtualized inner container, and when it is not
-              // scrolled the newest turn never mounts (anchorCount
-              // drops to 0, reply invisible, stale_reply turn 2).
-              var all = document.querySelectorAll('div, main, section, ul');
-              for (var sci = 0; sci < all.length; sci++) {
-                var el = all[sci];
-                if (el.scrollHeight > el.clientHeight + 40 && el.clientHeight > 80) {
-                  el.scrollTop = el.scrollHeight;
+              if (doScroll && nodes.length > 0) {
+                var scroller = null;
+                var anc = nodes[nodes.length - 1];
+                while (anc && anc !== document.body) {
+                  var tag = (anc.tagName || '').toLowerCase();
+                  if (tag !== 'form' && tag !== 'nav' && tag !== 'aside' &&
+                      anc.scrollHeight > anc.clientHeight + 40 && anc.clientHeight > 80) {
+                    var oy = window.getComputedStyle(anc).overflowY;
+                    if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') { scroller = anc; break; }
+                  }
+                  anc = anc.parentElement;
                 }
-              }
-              // Konsultasi Carbon low 15 Des: scroll bubble terakhir
-              // ke viewport supaya container virtualized me-mount
-              // turn terbaru (jangan cuma scroll sidebar).
-              if (nodes.length > 0) {
-                nodes[nodes.length - 1].scrollIntoView({ block: 'end' });
+                if (!scroller) scroller = document.scrollingElement;
+                if (scroller && (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) > 120) {
+                  scroller.scrollTop = scroller.scrollHeight;
+                }
               }
             } catch (e) {}
             function textHash(t) {

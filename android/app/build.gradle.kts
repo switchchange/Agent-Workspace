@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 27 // v1.7.9 konsultasi Carbon low: @all guard, batas tahap parser, strip DELEGASI, WebView scroll/telemetri/submit ulang (15 Des 2026)
-        versionName = "1.7.9"
+        versionCode = 28 // v1.7.10 konsultasi Carbon low: telemetri luar timeout, budget ack/stream, scroll stream saja 1 container (15 Des 2026)
+        versionName = "1.7.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
