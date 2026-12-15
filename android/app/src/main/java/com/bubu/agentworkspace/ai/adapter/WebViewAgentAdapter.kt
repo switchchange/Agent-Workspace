@@ -226,8 +226,11 @@ class WebViewAgentAdapter(
 
                     // 1. Classify the page; wait briefly for SPA hydration
                     //    while the baseline (message count/last text) settles.
-                    lastTelemetry.set("phase=HYDRATE elapsedMs=${System.currentTimeMillis() - startedMillis}")
+                    lastTelemetry.set("phase=HYDRATE:INSPECT_BASE elapsedMs=${System.currentTimeMillis() - startedMillis}")
                     var state = evalJson(webView, buildInspectJs(marker))
+                    if (state.optBoolean("evalTimeout", false)) {
+                        return@withHeadlessWebView fail(startedMillis, "webview_js_eval_timeout_pre_submit [telemetri ${lastTelemetry.get()}]")
+                    }
                     var stableBaseline = 0
                     var baselineKey = ""
                     var waitedMs = 0L
@@ -305,7 +308,11 @@ class WebViewAgentAdapter(
                     while (true) {
                         attempt++
                         if (!submitted) {
+                            lastTelemetry.set("phase=SUBMIT:DISPATCH elapsedMs=${System.currentTimeMillis() - startedMillis}")
                             val injected = evalJson(webView, buildSubmitPromptJs(prompt))
+                            if (injected.optBoolean("evalTimeout", false)) {
+                                return@withHeadlessWebView fail(startedMillis, "webview_eval_timeout_post_submit_uncertain [telemetri ${lastTelemetry.get()}]")
+                            }
                             if (!injected.optBoolean("ok", false)) {
                                 val err = injected.optString("error", "composer_not_found")
                                 if (err == "session_expired") sessionManager.markNeedsLogin(agentId)
@@ -696,15 +703,21 @@ class WebViewAgentAdapter(
         loadAndWait(webView, targetUrl)
     }
 
-    private suspend fun evalJson(webView: WebView, script: String): JSONObject =
-        withContext(Dispatchers.Main) {
-            val raw = suspendCancellableCoroutine<String> { cont ->
-                webView.evaluateJavascript(script) { value ->
-                    if (cont.isActive) cont.resume(value ?: "{}")
+    private suspend fun evalJson(webView: WebView, script: String): JSONObject {
+        // v1.7.11 Carbon low: evaluateJavascript tanpa timeout bisa
+        // menggantung selamanya di DOM histori raksasa (phase=HYDRATE
+        // 260s). Batasi 8s, callback telat diabaikan.
+        val raw = withTimeoutOrNull(8_000L) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine<String> { cont ->
+                    webView.evaluateJavascript(script) { value ->
+                        if (cont.isActive) cont.resume(value ?: "{}")
+                    }
                 }
             }
-            parseEvaluateJavascriptJson(raw)
-        }
+        } ?: return JSONObject().put("evalTimeout", true)
+        return parseEvaluateJavascriptJson(raw)
+    }
 
     private fun parseEvaluateJavascriptJson(raw: String): JSONObject {
         val trimmed = raw.trim()
@@ -759,36 +772,19 @@ class WebViewAgentAdapter(
                 st.display !== 'none' && st.visibility !== 'hidden' &&
                 parseFloat(st.opacity || '1') > 0;
             }
-            var selectors = [
-              '[data-message-author-role="assistant"]',
-              '[data-role="assistant"]',
-              '[class*="assistant-message" i]',
-              '[class*="agent-message" i]',
-              '[class*="ai-message" i]',
-              '[class*="bot-message" i]',
-              '.prose',
-              'main article',
-              '[class*="message-content" i]',
-              '[data-testid*="message" i]',
-              '[class*="markdown" i]'
-            ];
-            // v1.7.4: union of all candidate selectors (dedup), not
-            // first-match-only: muse.ai markup mixes .prose inside
-            // message containers, first-match could pick stale nodes.
-            var nodeSet = [];
-            for (var i = 0; i < selectors.length; i++) {
-              var found = document.querySelectorAll(selectors[i]);
-              for (var fi = 0; fi < found.length; fi++) {
-                if (nodeSet.indexOf(found[fi]) < 0) nodeSet.push(found[fi]);
-              }
-            }
-            nodeSet.sort(function(a, b) {
-              var pos = a.compareDocumentPosition(b);
-              if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-              if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-              return 0;
-            });
-            var nodes = nodeSet;
+            // v1.7.11 Carbon low: satu querySelectorAll gabungan
+            // (document order, bebas duplikat), ambil 24 node ekor
+            // saja. Hapus dedup O(N^2)+sort compareDocumentPosition
+            // yang menggantung di thread histori raksasa.
+            var allNodes = document.querySelectorAll(
+              '[data-message-author-role="assistant"], [data-role="assistant"], ' +
+              '[class*="assistant-message" i], [class*="agent-message" i], ' +
+              '[class*="ai-message" i], [class*="bot-message" i], .prose, ' +
+              'main article, [class*="message-content" i], ' +
+              '[data-testid*="message" i], [class*="markdown" i]');
+            var totalMsgCount = allNodes.length;
+            var nodes = [];
+            for (var ti = Math.max(0, totalMsgCount - 24); ti < totalMsgCount; ti++) nodes.push(allNodes[ti]);
             // v1.7.10 Carbon low: auto-scroll HANYA fase stream
             // tiap 4 poll, satu container chat saja, tanpa
             // scrollIntoView/scroll-semua (layout thrashing +
@@ -822,12 +818,12 @@ class WebViewAgentAdapter(
             }
             var nodeHashes = [];
             for (var nhi = 0; nhi < nodes.length; nhi++) {
-              nodeHashes.push(textHash(nodes[nhi].innerText || nodes[nhi].textContent || ''));
+              nodeHashes.push(textHash(nodes[nhi].textContent || nodes[nhi].textContent || ''));
             }
             var lastText = '';
             if (nodes.length > 0) {
               var lastNode = nodes[nodes.length - 1];
-              lastText = (lastNode.innerText || lastNode.textContent || '').trim();
+              lastText = (lastNode.textContent || lastNode.textContent || '').trim();
             }
             // Find anchor: marker text OUTSIDE the composer. A marker
             // still inside textarea/contenteditable means the prompt
@@ -847,28 +843,20 @@ class WebViewAgentAdapter(
               }
               return false;
             }
-            if (document.body) {
-              var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-              var tn;
-              while ((tn = walker.nextNode())) {
-                if (tn.nodeValue && tn.nodeValue.indexOf(marker) >= 0) {
-                  if (inComposer(tn.parentElement)) { anchorInComposer = true; }
-                  else {
-                    // v1.7.5: LAST visible occurrence = newest user
-                    // bubble; first hit may be title/sidebar/history.
-                    anchorCount++;
-                    if (isVisible(tn.parentElement) || !anchor) anchor = tn.parentElement;
-                  }
-                }
+            // v1.7.11: cari marker hanya di 24 node ekor + composer,
+            // bukan TreeWalker seluruh document.body.
+            for (var ai3 = nodes.length - 1; ai3 >= 0; ai3--) {
+              var nt = nodes[ai3].textContent || '';
+              if (nt.indexOf(marker) >= 0 && !inComposer(nodes[ai3])) {
+                anchorCount++;
+                if (!anchor) anchor = nodes[ai3];
               }
-              // contenteditable value may not surface as a text node
-              // in every engine: also check composer values directly.
-              var comps = document.querySelectorAll(
-                'textarea, [contenteditable="true"], [role="textbox"]');
-              for (var ci = 0; ci < comps.length; ci++) {
-                var cv = comps[ci].value || comps[ci].innerText || '';
-                if (cv.indexOf(marker) >= 0) anchorInComposer = true;
-              }
+            }
+            var comps = document.querySelectorAll(
+              'textarea, [contenteditable="true"], [role="textbox"]');
+            for (var ci = 0; ci < comps.length; ci++) {
+              var cv = comps[ci].value || comps[ci].textContent || '';
+              if (cv.indexOf(marker) >= 0) anchorInComposer = true;
             }
             var replyText = '';
             var replySource = 'none';
@@ -882,7 +870,7 @@ class WebViewAgentAdapter(
                   // so a real fresh reply looked unverified. Prefer
                   // the ACK token itself; fall back to text after
                   // the FIRST marker (the user bubble).
-                  var ct = (node.innerText || node.textContent || '');
+                  var ct = (node.textContent || node.textContent || '');
                   var ackTag = '[ACK:' + marker + ']';
                   var ai = ct.lastIndexOf(ackTag);
                   if (ai >= 0) {
@@ -900,7 +888,7 @@ class WebViewAgentAdapter(
                 }
                 var pos = anchor.compareDocumentPosition(node);
                 if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
-                  var t = (node.innerText || node.textContent || '').trim();
+                  var t = (node.textContent || node.textContent || '').trim();
                   // Skip a node that is just our own prompt echoed back.
                   // Keep the LAST assistant node after the anchor:
                   // streaming appends to / replaces it as it grows.
@@ -918,7 +906,7 @@ class WebViewAgentAdapter(
                 var sibText = '';
                 while (sib) {
                   if (!inComposer(sib) && isVisible(sib)) {
-                    sibText += '\n' + (sib.innerText || sib.textContent || '');
+                    sibText += '\n' + (sib.textContent || sib.textContent || '');
                   }
                   sib = sib.nextElementSibling;
                 }
@@ -939,7 +927,7 @@ class WebViewAgentAdapter(
             // reply, so extracting from it in body text is proof of
             // freshness even when anchorCount drops to 0.
             if (!replyText || replyText.indexOf('[ACK:' + marker + ']') < 0) {
-              var bodyText = document.body ? (document.body.innerText || '') : '';
+              var bodyText = nodes.map(function(n){ return n.textContent || ''; }).join('\n');
               var ackTag2 = '[ACK:' + marker + ']';
               var ai2 = bodyText.lastIndexOf(ackTag2);
               if (ai2 >= 0) {
@@ -971,12 +959,12 @@ class WebViewAgentAdapter(
               isAuthWall: !!isAuthWall,
               hasBlockingModal: hasBlockingModal,
               loginWall: !!isAuthWall,
-              messageCount: nodes.length,
+              messageCount: totalMsgCount,
               lastText: lastText,
               anchorFound: !!anchor, anchorInComposer: anchorInComposer, anchorCount: anchorCount,
-              bodyTextLen: document.body ? (document.body.innerText || '').length : 0,
+              bodyTextLen: nodes.reduce(function(a,n){ return a + (n.textContent || '').length; }, 0),
               lastTextLen: lastText.length,
-              composerLen: composer ? ((composer.value || composer.innerText || '').length) : 0,
+              composerLen: composer ? ((composer.value || composer.textContent || '').length) : 0,
               composerHasMarker: anchorInComposer,
               sendDisabled: (function() {
                 var b = document.querySelector(

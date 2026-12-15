@@ -654,7 +654,7 @@ class OfficeViewModel @Inject constructor(
                 )
                 postSystemMessage(
                     channelId,
-                    "Relay Mandor v1.7.10 dimulai: tiket induk [${indukId.take(8)}] " +
+                    "Relay Mandor v1.7.11 dimulai: tiket induk [${indukId.take(8)}] " +
                         "@${mandorAgent.name}. Mandor menyusun rencana tahap, hasil tiap " +
                         "tahap balik ke mandor untuk putusan LANJUT/REVISI/GAGAL, " +
                         "FINAL dikirim ke Master. Maks 8 tahap, 2 revisi/tahap, " +
