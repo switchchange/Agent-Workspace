@@ -9,6 +9,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -202,7 +210,7 @@ fun StickyComposer(
             onInsertTextConsumed()
         }
     }
-    Column(modifier.fillMaxWidth().padding(8.dp)) {
+    Column(modifier.fillMaxWidth().imePadding().navigationBarsPadding().padding(8.dp)) { // v1.7.17 fix Kirim: composer naik di atas keyboard
         if (replyingTo != null) {
             Row {
                 Text(if (isIndonesian) "Membalas pesan…" else "Replying to message…", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
@@ -258,13 +266,19 @@ fun StickyComposer(
                 }
             }
         }
-        Row {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+        ) {
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },
                 placeholder = { Text(if (isIndonesian) "Pesan… @ai, @NamaAgen, @all" else "Message… @ai, @AgentName, @all") },
-                modifier = Modifier.weight(1f),
+                // v1.7.17: boleh menyusut di bawah min-width Material3
+                // 280dp supaya tombol Kirim tidak terdorong keluar kanan.
+                modifier = Modifier.weight(1f).widthIn(min = 0.dp),
             )
+            Spacer(Modifier.width(8.dp))
             Button(
                 onClick = {
                     onSend(text, attachments)
@@ -272,8 +286,9 @@ fun StickyComposer(
                     attachments = emptyList()
                 },
                 enabled = text.isNotBlank() || attachments.isNotEmpty(),
-                modifier = Modifier.padding(start = 8.dp),
-            ) { Text(if (isIndonesian) "Kirim" else "Send") }
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                modifier = Modifier.defaultMinSize(minWidth = 64.dp, minHeight = 48.dp).wrapContentWidth(),
+            ) { Text(if (isIndonesian) "Kirim" else "Send", maxLines = 1, softWrap = false) }
         }
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
