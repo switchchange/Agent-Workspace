@@ -229,7 +229,15 @@ class WebViewAgentAdapter(
                     lastTelemetry.set("phase=HYDRATE:INSPECT_BASE elapsedMs=${System.currentTimeMillis() - startedMillis}")
                     var state = evalJson(webView, buildInspectJs(marker))
                     if (state.optBoolean("evalTimeout", false)) {
-                        return@withHeadlessWebView fail(startedMillis, "webview_js_eval_timeout_pre_submit [telemetri ${lastTelemetry.get()}]")
+                        // v1.7.12 Carbon low: pre-submit aman reload
+                        // sekali (cookie/sesi utuh), inspect ulang,
+                        // baru fail cepat bila tetap hang.
+                        lastTelemetry.set("phase=HYDRATE:RELOAD_ONCE elapsedMs=${System.currentTimeMillis() - startedMillis}")
+                        loadAndWait(webView, targetUrl)
+                        state = evalJson(webView, buildInspectJs(marker))
+                        if (state.optBoolean("evalTimeout", false)) {
+                            return@withHeadlessWebView fail(startedMillis, "webview_js_eval_timeout_pre_submit [telemetri ${lastTelemetry.get()}]")
+                        }
                     }
                     var stableBaseline = 0
                     var baselineKey = ""
@@ -779,9 +787,8 @@ class WebViewAgentAdapter(
             var allNodes = document.querySelectorAll(
               '[data-message-author-role="assistant"], [data-role="assistant"], ' +
               '[class*="assistant-message" i], [class*="agent-message" i], ' +
-              '[class*="ai-message" i], [class*="bot-message" i], .prose, ' +
-              'main article, [class*="message-content" i], ' +
-              '[data-testid*="message" i], [class*="markdown" i]');
+              '[class*="ai-message" i], [class*="bot-message" i], ' +
+              'main article');
             var totalMsgCount = allNodes.length;
             var nodes = [];
             for (var ti = Math.max(0, totalMsgCount - 24); ti < totalMsgCount; ti++) nodes.push(allNodes[ti]);

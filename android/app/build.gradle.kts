@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 29 // v1.7.11 konsultasi Carbon low: inspect ekor 24 node textContent, timeout evalJson 8s (15 Des 2026)
-        versionName = "1.7.11"
+        versionCode = 30 // v1.7.12 reload sekali pre-submit eval timeout, selector inspect dipersempit (15 Des 2026)
+        versionName = "1.7.12"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
