@@ -710,83 +710,58 @@ class WebViewAgentAdapter(
     @Volatile private var lastRotationTelemetry: String = "rotate=none"
 
     /**
-     * v1.7.14 Carbon low: leave the giant Main-chat DOM without JS
-     * (about:blank -> light same-origin page), probe ONLY nav/
-     * header/aside for the New Chat control, and if needed probe
-     * early while /chat loads before history mounts. Old thread,
-     * session and cookies are never deleted. Null = fail fast.
+     * v1.7.15 Carbon low: recycle already done by caller; cut the
+     * giant Main-chat DOM with about:blank, then go straight to
+     * the new side-thread draft /thread/new (root redirects to the
+     * giant Main chat, never open it). Verify heartbeat, URL and
+     * empty composer before returning. Old thread/session kept.
      */
     private suspend fun rotateToNewThread(webView: WebView, targetUrl: String): String? {
         val oldUrl = currentUrl(webView).orEmpty()
         val origin = runCatching {
             val u = java.net.URI(targetUrl); "${u.scheme}://${u.host}"
         }.getOrDefault("https://muse.ai")
-        // Stage A: cut the old DOM natively.
         withContext(Dispatchers.Main) { runCatching { webView.stopLoading() } }
         loadAndWait(webView, "about:blank")
-        // Stage B: light same-origin page, heartbeat + nav probe.
-        loadAndWait(webView, "$origin/")
+        loadAndWait(webView, "$origin/thread/new")
+        // Heartbeat with SPA warmup window (probe every 1s, 10s max).
+        var hbMs = -1L
+        var hbOk = false
         val hbStart = System.currentTimeMillis()
-        val hb = evalJson(webView, "JSON.stringify({ok:true})", 1_500L)
-        val hbMs = System.currentTimeMillis() - hbStart
-        if (hb.optBoolean("evalTimeout", false)) {
-            lastRotationTelemetry = "rotate=heartbeat_timeout hbMs=$hbMs oldUrl=$oldUrl"
+        while (System.currentTimeMillis() - hbStart < 10_000L) {
+            val t0 = System.currentTimeMillis()
+            val hb = evalJson(webView, "JSON.stringify({ok:true})", 1_500L)
+            hbMs = System.currentTimeMillis() - t0
+            if (!hb.optBoolean("evalTimeout", false)) { hbOk = true; break }
+            delay(1_000L)
+        }
+        val now = currentUrl(webView).orEmpty()
+        if (!hbOk) {
+            lastRotationTelemetry =
+                "rotate=hb_timeout_on_thread_new hbMs=$hbMs url=$now oldUrl=$oldUrl"
             return null
         }
-        var probe = JSONObject()
-        for (attempt in 1..3) {
-            probe = evalJson(webView, buildNewChatClickJs(), 2_500L)
-            if (probe.optBoolean("clicked", false)) break
-            if (probe.optBoolean("evalTimeout", false)) break
-            delay(800L)
+        if (sessionManager.isBareChatRoot(now)) {
+            withContext(Dispatchers.Main) { runCatching { webView.stopLoading() } }
+            lastRotationTelemetry =
+                "rotate=redirected_to_bare_chat hbMs=$hbMs url=$now oldUrl=$oldUrl"
+            return null
         }
-        if (probe.optBoolean("clicked", false)) {
-            waitRotatedThread(webView, oldUrl)?.let {
-                lastRotationTelemetry =
-                    "rotate=ok_light label=${probe.optString("label", "").take(40)} hbMs=$hbMs newUrl=$it"
-                return it
-            }
+        if (!sessionManager.isNewThreadDraftUrl(now) && !sessionManager.isThreadUrl(now)) {
+            lastRotationTelemetry = "rotate=url_not_thread hbMs=$hbMs url=$now oldUrl=$oldUrl"
+            return null
         }
-        // Stage C: load /chat but probe the shell early, before the
-        // giant history finishes mounting.
-        withContext(Dispatchers.Main) {
-            webView.webViewClient = pageClient()
-            webView.loadUrl(targetUrl)
-        }
-        var lastProbe = probe
-        for (attempt in 1..8) {
-            delay(800L)
-            val now = currentUrl(webView).orEmpty()
-            if (sessionManager.isThreadUrl(now) && now != oldUrl) {
-                lastRotationTelemetry = "rotate=ok_early_url hbMs=$hbMs newUrl=$now"
-                return now
-            }
-            lastProbe = evalJson(webView, buildNewChatClickJs(), 2_500L)
-            if (lastProbe.optBoolean("clicked", false)) {
-                waitRotatedThread(webView, oldUrl)?.let {
-                    lastRotationTelemetry =
-                        "rotate=ok_early_click label=${lastProbe.optString("label", "").take(40)} hbMs=$hbMs newUrl=$it"
-                    return it
-                }
-                break
-            }
-            if (lastProbe.optBoolean("evalTimeout", false)) break
-        }
-        // Empty-composer-at-root acceptance (provably not Main chat).
         val state = evalJson(webView, buildInspectJs("ROTATE"), 2_500L)
-        val now = currentUrl(webView).orEmpty()
-        if (!state.optBoolean("evalTimeout", false) &&
-            state.optBoolean("hasComposer", false) &&
-            state.optInt("messageCount", -1) == 0
-        ) {
-            lastRotationTelemetry = "rotate=ok_empty_root hbMs=$hbMs url=$now"
-            return now.ifBlank { targetUrl }
+        val msgCount = state.optInt("messageCount", -1)
+        val hasComposer = state.optBoolean("hasComposer", false)
+        if (state.optBoolean("evalTimeout", false) || !hasComposer || msgCount != 0) {
+            lastRotationTelemetry =
+                "rotate=composer_missing hbMs=$hbMs url=$now msgCount=$msgCount " +
+                "composer=$hasComposer inspectTimeout=${state.optBoolean("evalTimeout", false)}"
+            return null
         }
-        lastRotationTelemetry =
-            "rotate=failed hbMs=$hbMs lightClicked=${probe.optBoolean("clicked", false)} " +
-            "candidates=${lastProbe.optString("candidates", "").take(160)} " +
-            "probeTimeout=${lastProbe.optBoolean("evalTimeout", false)} url=$now oldUrl=$oldUrl"
-        return null
+        lastRotationTelemetry = "rotate=ok_thread_new hbMs=$hbMs newUrl=$now msgCount=0"
+        return now
     }
 
     private suspend fun waitRotatedThread(webView: WebView, oldUrl: String): String? {
@@ -866,7 +841,13 @@ class WebViewAgentAdapter(
             // v1.7.13: bare root matches ONLY bare root (a thread
             // URL startsWith root but is the old giant thread);
             // a pinned thread target allows query/subpath suffix.
-            if (sessionManager.isBareChatRoot(targetUrl)) {
+            if (sessionManager.isNewThreadDraftUrl(targetUrl) &&
+                sessionManager.isThreadUrl(current)
+            ) {
+                // v1.7.15 two-phase pin: draft upgraded to /thread/<id>
+                // after the first send; stay on that thread.
+                true
+            } else if (sessionManager.isBareChatRoot(targetUrl)) {
                 sessionManager.isBareChatRoot(current) && current.isNotBlank()
             } else {
                 current.startsWith(targetUrl.substringBefore('?')) && current.isNotBlank()

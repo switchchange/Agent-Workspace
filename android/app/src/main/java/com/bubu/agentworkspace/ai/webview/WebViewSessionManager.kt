@@ -156,14 +156,27 @@ class WebViewSessionManager @Inject constructor(
         return path.trimEnd('/') == "/chat" || path.isBlank() || path == "/"
     }
 
-    /** Thread-specific chat URL: /chat/<id> or /chat?thread=... */
+    /** Thread-specific URL: /thread/<id>, /chat/<id>, /chat?thread= */
     fun isThreadUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         val uri = runCatching { java.net.URI(normalizeUrl(url)) }.getOrNull() ?: return false
         val path = uri.path.orEmpty().trimEnd('/')
+        // v1.7.15: side chats live at /thread/<id>; /thread/new is
+        // the empty draft, not a pinned thread yet.
+        if (path.startsWith("/thread/") && path != "/thread/new" &&
+            path.length > "/thread/".length
+        ) return true
         if (path.startsWith("/chat/") && path.length > "/chat/".length) return true
         val q = uri.query.orEmpty()
         return path == "/chat" && (q.contains("thread=") || q.contains("chat=") || q.contains("id="))
+    }
+
+    /** Empty new-thread draft URL: /thread/new (turn 1 only). */
+    fun isNewThreadDraftUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val path = runCatching { java.net.URI(normalizeUrl(url)).path.orEmpty() }
+            .getOrDefault("").trimEnd('/')
+        return path == "/thread/new"
     }
 
     fun isRotatePending(agentId: String): Boolean =

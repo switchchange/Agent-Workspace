@@ -120,10 +120,10 @@ fun WebLoginDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             OutlinedButton(
-                                onClick = { webViewRef?.loadUrl("https://muse.ai/") },
+                                onClick = { webViewRef?.loadUrl("https://muse.ai/thread/new") },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text(if (isIndonesian) "Buka Ringan" else "Open Light", maxLines = 1)
+                                Text(if (isIndonesian) "Thread Baru" else "New Thread", maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = { webViewRef?.stopLoading() },
