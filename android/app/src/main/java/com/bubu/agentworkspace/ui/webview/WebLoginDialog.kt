@@ -112,6 +112,34 @@ fun WebLoginDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (sessionManager.isRotatePending(agentId)) {
+                        // v1.7.14 manual rotation fallback for THIS
+                        // agent only: light page, then pin thread URL.
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { webViewRef?.loadUrl("https://muse.ai/") },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (isIndonesian) "Buka Ringan" else "Open Light", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { webViewRef?.stopLoading() },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (isIndonesian) "Stop Render" else "Stop Render", maxLines = 1)
+                            }
+                            Button(
+                                onClick = { onLoginSaved(webViewRef?.url ?: currentUrl) },
+                                modifier = Modifier.weight(1.4f),
+                            ) {
+                                Text(if (isIndonesian) "Pin URL Ini" else "Pin This URL", maxLines = 1)
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
                     Spacer(Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),

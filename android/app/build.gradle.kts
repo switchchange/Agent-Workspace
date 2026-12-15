@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 31 // v1.7.12 reload sekali pre-submit eval timeout, selector inspect dipersempit (15 Des 2026)
-        versionName = "1.7.13"
+        versionCode = 32 // v1.7.12 reload sekali pre-submit eval timeout, selector inspect dipersempit (15 Des 2026)
+        versionName = "1.7.14"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

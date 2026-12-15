@@ -221,6 +221,12 @@ class WebViewAgentAdapter(
             // v1.7.10 Carbon low: telemetri terakhir di luar
             // withTimeoutOrNull agar outer timeout tidak menghapus bukti.
             val lastTelemetry = java.util.concurrent.atomic.AtomicReference("phase=START")
+            // v1.7.14 Carbon low: recycle ONLY this agent's pooled
+            // WebView before rotation (profile/cookies on disk stay),
+            // so a wedged giant-thread renderer cannot block JS.
+            if (sessionManager.isRotatePending(agentId)) {
+                sessionManager.releaseWebView(agentId)
+            }
             val timedResult = withTimeoutOrNull(timeoutMillis) {
                 sessionManager.withHeadlessWebView(agentId) { webView ->
                     // v1.7.13 Carbon low: explicit one-shot rotation
@@ -704,82 +710,133 @@ class WebViewAgentAdapter(
     @Volatile private var lastRotationTelemetry: String = "rotate=none"
 
     /**
-     * v1.7.13 Carbon low: create a NEW chat thread via the page's
-     * own New Chat control (route never guessed), verify the URL
-     * became thread-specific (or an empty composer at root), and
-     * return it. Old thread/session/cookies are never deleted.
-     * Returns null on failure; caller fails fast, no prompt sent.
+     * v1.7.14 Carbon low: leave the giant Main-chat DOM without JS
+     * (about:blank -> light same-origin page), probe ONLY nav/
+     * header/aside for the New Chat control, and if needed probe
+     * early while /chat loads before history mounts. Old thread,
+     * session and cookies are never deleted. Null = fail fast.
      */
     private suspend fun rotateToNewThread(webView: WebView, targetUrl: String): String? {
         val oldUrl = currentUrl(webView).orEmpty()
+        val origin = runCatching {
+            val u = java.net.URI(targetUrl); "${u.scheme}://${u.host}"
+        }.getOrDefault("https://muse.ai")
+        // Stage A: cut the old DOM natively.
         withContext(Dispatchers.Main) { runCatching { webView.stopLoading() } }
-        if (oldUrl.isBlank() || oldUrl == "about:blank") {
-            loadAndWait(webView, targetUrl)
-        }
-        val probe = evalJson(webView, buildNewChatClickJs())
-        if (probe.optBoolean("evalTimeout", false)) {
-            lastRotationTelemetry = "rotate=probe_eval_timeout oldUrl=$oldUrl"
+        loadAndWait(webView, "about:blank")
+        // Stage B: light same-origin page, heartbeat + nav probe.
+        loadAndWait(webView, "$origin/")
+        val hbStart = System.currentTimeMillis()
+        val hb = evalJson(webView, "JSON.stringify({ok:true})", 1_500L)
+        val hbMs = System.currentTimeMillis() - hbStart
+        if (hb.optBoolean("evalTimeout", false)) {
+            lastRotationTelemetry = "rotate=heartbeat_timeout hbMs=$hbMs oldUrl=$oldUrl"
             return null
         }
-        val clicked = probe.optBoolean("clicked", false)
-        val label = probe.optString("label", "").take(60)
-        val candidates = probe.optString("candidates", "").take(200)
-        if (!clicked) {
-            lastRotationTelemetry = "rotate=no_new_chat_control candidates=$candidates oldUrl=$oldUrl"
-            return null
+        var probe = JSONObject()
+        for (attempt in 1..3) {
+            probe = evalJson(webView, buildNewChatClickJs(), 2_500L)
+            if (probe.optBoolean("clicked", false)) break
+            if (probe.optBoolean("evalTimeout", false)) break
+            delay(800L)
         }
-        // Wait for SPA pushState to a thread-specific URL.
-        var waited = 0L
-        while (waited < 15_000L) {
-            delay(700L); waited += 700L
-            val now = currentUrl(webView).orEmpty()
-            if (sessionManager.isThreadUrl(now) && now != oldUrl) {
-                lastRotationTelemetry = "rotate=ok label=$label newUrl=$now waitedMs=$waited"
-                return now
+        if (probe.optBoolean("clicked", false)) {
+            waitRotatedThread(webView, oldUrl)?.let {
+                lastRotationTelemetry =
+                    "rotate=ok_light label=${probe.optString("label", "").take(40)} hbMs=$hbMs newUrl=$it"
+                return it
             }
         }
-        // Some UIs open an empty composer at root first; accept only
-        // if the page is provably empty (Main chat has many nodes).
-        val state = evalJson(webView, buildInspectJs("ROTATE"))
+        // Stage C: load /chat but probe the shell early, before the
+        // giant history finishes mounting.
+        withContext(Dispatchers.Main) {
+            webView.webViewClient = pageClient()
+            webView.loadUrl(targetUrl)
+        }
+        var lastProbe = probe
+        for (attempt in 1..8) {
+            delay(800L)
+            val now = currentUrl(webView).orEmpty()
+            if (sessionManager.isThreadUrl(now) && now != oldUrl) {
+                lastRotationTelemetry = "rotate=ok_early_url hbMs=$hbMs newUrl=$now"
+                return now
+            }
+            lastProbe = evalJson(webView, buildNewChatClickJs(), 2_500L)
+            if (lastProbe.optBoolean("clicked", false)) {
+                waitRotatedThread(webView, oldUrl)?.let {
+                    lastRotationTelemetry =
+                        "rotate=ok_early_click label=${lastProbe.optString("label", "").take(40)} hbMs=$hbMs newUrl=$it"
+                    return it
+                }
+                break
+            }
+            if (lastProbe.optBoolean("evalTimeout", false)) break
+        }
+        // Empty-composer-at-root acceptance (provably not Main chat).
+        val state = evalJson(webView, buildInspectJs("ROTATE"), 2_500L)
         val now = currentUrl(webView).orEmpty()
         if (!state.optBoolean("evalTimeout", false) &&
             state.optBoolean("hasComposer", false) &&
             state.optInt("messageCount", -1) == 0
         ) {
-            lastRotationTelemetry = "rotate=ok_empty_root label=$label url=$now"
+            lastRotationTelemetry = "rotate=ok_empty_root hbMs=$hbMs url=$now"
             return now.ifBlank { targetUrl }
         }
         lastRotationTelemetry =
-            "rotate=url_not_thread label=$label url=$now msgCount=${state.optInt("messageCount", -1)} oldUrl=$oldUrl"
+            "rotate=failed hbMs=$hbMs lightClicked=${probe.optBoolean("clicked", false)} " +
+            "candidates=${lastProbe.optString("candidates", "").take(160)} " +
+            "probeTimeout=${lastProbe.optBoolean("evalTimeout", false)} url=$now oldUrl=$oldUrl"
         return null
     }
 
+    private suspend fun waitRotatedThread(webView: WebView, oldUrl: String): String? {
+        var waited = 0L
+        while (waited < 15_000L) {
+            delay(700L); waited += 700L
+            val now = currentUrl(webView).orEmpty()
+            if (sessionManager.isThreadUrl(now) && now != oldUrl) return now
+        }
+        val state = evalJson(webView, buildInspectJs("ROTATE"), 2_500L)
+        val now = currentUrl(webView).orEmpty()
+        if (!state.optBoolean("evalTimeout", false) &&
+            state.optBoolean("hasComposer", false) &&
+            state.optInt("messageCount", -1) == 0
+        ) return now.ifBlank { null }
+        return null
+    }
+
+    /** Nav/header/aside-scoped New Chat probe; textContent only. */
     private fun buildNewChatClickJs(): String = """
         (() => {
-          const els = Array.from(document.querySelectorAll('a, button, [role="button"]'));
-          const info = els.map(el => {
-            const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
-            const aria = el.getAttribute('aria-label') || '';
-            const title = el.getAttribute('title') || '';
-            const href = el.getAttribute('href') || '';
-            const r = el.getBoundingClientRect();
-            const visible = r.width > 0 && r.height > 0;
-            return { el, text, aria, title, href, visible,
-                     hay: (text + ' ' + aria + ' ' + title + ' ' + href).toLowerCase() };
-          });
+          const roots = document.querySelectorAll('nav, header, aside, [role="navigation"]');
+          const scopes = roots.length ? Array.from(roots) : [document.body];
           const strong = /(new chat|chat baru|new thread|thread baru|new conversation|percakapan baru|mulai chat|buat chat)/;
           const hrefNew = /(\/chat\/new|new[-_]?chat|new[-_]?thread)/;
-          let pick = info.find(i => i.visible && strong.test(i.hay))
-                  || info.find(i => i.visible && hrefNew.test(i.href.toLowerCase()))
-                  || info.find(i => i.visible && (i.text === '+' || i.aria === '+'));
-          const candidates = info.filter(i => i.visible && /(new|chat|thread|baru|\+)/.test(i.hay))
-            .slice(0, 12).map(i => (i.text || i.aria || i.title || i.href).slice(0, 40)).join('|');
-          if (!pick) return JSON.stringify({ clicked: false, candidates, url: location.href });
-          pick.el.scrollIntoView({ block: 'center' });
-          pick.el.click();
-          return JSON.stringify({ clicked: true,
-            label: (pick.text || pick.aria || pick.title || pick.href).slice(0, 60),
-            candidates, url: location.href });
+          let candidates = [];
+          for (const root of scopes) {
+            const els = root.querySelectorAll('a[href], button, [role="button"]');
+            for (let i = 0; i < Math.min(els.length, 160); i++) {
+              const el = els[i];
+              const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+              const aria = el.getAttribute('aria-label') || '';
+              const title = el.getAttribute('title') || '';
+              const href = el.getAttribute('href') || '';
+              const hay = (text + ' ' + aria + ' ' + title + ' ' + href).toLowerCase();
+              if (/(new|chat|thread|baru)/.test(hay) && candidates.length < 12) {
+                candidates.push((text || aria || title || href).slice(0, 40));
+              }
+              if (strong.test(hay) || hrefNew.test(href.toLowerCase())) {
+                el.click();
+                return JSON.stringify({ clicked: true,
+                  label: (text || aria || title || href).slice(0, 60),
+                  candidates: candidates.join('|'), url: location.href,
+                  nodes: document.getElementsByTagName('*').length });
+              }
+            }
+          }
+          return JSON.stringify({ clicked: false, candidates: candidates.join('|'),
+            url: location.href, ready: document.readyState,
+            nodes: document.getElementsByTagName('*').length });
         })()
     """.trimIndent()
 
@@ -822,11 +879,15 @@ class WebViewAgentAdapter(
         loadAndWait(webView, targetUrl)
     }
 
-    private suspend fun evalJson(webView: WebView, script: String): JSONObject {
+    private suspend fun evalJson(
+        webView: WebView,
+        script: String,
+        timeoutMs: Long = 8_000L,
+    ): JSONObject {
         // v1.7.11 Carbon low: evaluateJavascript tanpa timeout bisa
         // menggantung selamanya di DOM histori raksasa (phase=HYDRATE
         // 260s). Batasi 8s, callback telat diabaikan.
-        val raw = withTimeoutOrNull(8_000L) {
+        val raw = withTimeoutOrNull(timeoutMs) {
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine<String> { cont ->
                     webView.evaluateJavascript(script) { value ->
