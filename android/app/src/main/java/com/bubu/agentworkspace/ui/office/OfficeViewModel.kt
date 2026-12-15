@@ -625,9 +625,15 @@ class OfficeViewModel @Inject constructor(
             // (atau satu agen) memuat mandor/autopilot/relay masuk
             // mode relay autopilot. Chat biasa tidak berubah.
             val relayKeywords = listOf("mandor", "autopilot", "relay")
+            // v1.7.8: mandor = Planner bila disebut, selain itu agen
+            // mention PERTAMA. Pekerja boleh ikut di-@mention dalam
+            // perintah ("tahap1 wajib @X tahap2 wajib @Y") — itu
+            // instruksi untuk mandor, bukan dispatch massal ke semua
+            // mention (bug terbukti 15 Des: relay tidak jalan, semua
+            // agen didispatch sendiri-sendiri).
             val mandorAgent = agentTargets.firstOrNull {
                 it.name.equals("Planner", ignoreCase = true)
-            } ?: agentTargets.singleOrNull()
+            } ?: agentTargets.firstOrNull()
             if (mandorAgent != null && relayKeywords.any {
                     trimmed.contains(it, ignoreCase = true)
                 } && relayJob?.isActive != true) {

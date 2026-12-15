@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 25 // v1.7.7 relay mandor autopilot fix putusan+sweep (14 Des 2026)
-        versionName = "1.7.7"
+        versionCode = 26 // v1.7.8 relay trigger mention pertama + WebView body-ack/anchor-lost reload (15 Des 2026)
+        versionName = "1.7.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

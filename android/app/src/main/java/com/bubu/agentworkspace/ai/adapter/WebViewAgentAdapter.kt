@@ -447,7 +447,7 @@ class WebViewAgentAdapter(
                             // ACK-less. Length guard stays strict
                             // only for non-structural candidates.
                             val structurallyFresh = replySource in
-                                setOf("anchor", "sibling", "container", "container-ack")
+                                setOf("anchor", "sibling", "container", "container-ack", "body-ack")
                             val staleCandidate = reply.isNotBlank() && !hasAck && (
                                 reply == baselineLastText.trim() ||
                                     replyHash in baselineHashes ||
@@ -491,6 +491,22 @@ class WebViewAgentAdapter(
                             // at all -> reload ONCE to catch a reply saved
                             // server-side, then fail honestly by 100s
                             // instead of burning 135s.
+                            // v1.7.8: anchor bubble hilang dari DOM
+                            // (anchorCount=0) + balasan kosong >60 dtk
+                            // = halaman remount/virtualisasi; reload
+                            // URL thread sekali walau bodyDelta besar
+                            // (bodyDelta raksasa dari history yang baru
+                            // termuat dulu memblokir reload ini, lalu
+                            // menunggu cap penuh = stale_reply Planner).
+                            if (reply.isBlank() && !reloadedOnce &&
+                                poll.optInt("anchorCount", 0) == 0 &&
+                                streamElapsed > 60_000L
+                            ) {
+                                reloadedOnce = true
+                                streamEmptyRetried = true
+                                loadAndWait(webView, currentUrl(webView) ?: targetUrl)
+                                continue
+                            }
                             if (reply.isBlank() && bodyDelta < 30 &&
                                 streamElapsed > FIRST_TOKEN_MILLIS
                             ) {
@@ -879,6 +895,24 @@ class WebViewAgentAdapter(
                 if (sibText.length > 20 && sibText.indexOf('[REQ:' + marker + ']') < 0 &&
                     sibText.length < 20000) { replyText = sibText; replySource = 'sibling'; }
                 climb = climb.parentElement;
+              }
+            }
+            // v1.7.8 body-ACK fallback (Astra anchor+nonce): the
+            // anchor bubble can unmount (virtualized list / SPA
+            // remount) while the reply exists elsewhere in the page.
+            // The [ACK:marker] token only exists in THIS request's
+            // reply, so extracting from it in body text is proof of
+            // freshness even when anchorCount drops to 0.
+            if (!replyText || replyText.indexOf('[ACK:' + marker + ']') < 0) {
+              var bodyText = document.body ? (document.body.innerText || '') : '';
+              var ackTag2 = '[ACK:' + marker + ']';
+              var ai2 = bodyText.lastIndexOf(ackTag2);
+              if (ai2 >= 0) {
+                var tail = bodyText.substring(ai2, ai2 + 6000);
+                var nextReq = tail.indexOf('[REQ:', ackTag2.length);
+                if (nextReq > 0) tail = tail.substring(0, nextReq);
+                tail = tail.trim();
+                if (tail.length > 20) { replyText = tail; replySource = 'body-ack'; }
               }
             }
             var replyCleanForHash = replyText
