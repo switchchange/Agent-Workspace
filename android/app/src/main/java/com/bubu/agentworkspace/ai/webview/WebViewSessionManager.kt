@@ -63,7 +63,7 @@ class WebViewSessionManager @Inject constructor(
     companion object {
         const val IDLE_EVICT_MILLIS = 120_000L
         /** v1.7.1 lazy pool: at most 2 headless WebViews alive at once. */
-        const val MAX_LIVE_WEBVIEWS = 2 // v1.7.4 warm pool 2 (Carbon: aman RAM 4GB; semaphore WebView 2, fallback cookie-swap tetap serial)
+        const val MAX_LIVE_WEBVIEWS = 1 // v1.7.16 Carbon low: Waydroid RAM 3,7GB, renderer sandboxed gagal attach dgn pool 2; maks 1 WebView hidup
         /** v1.7.1 circuit breaker: 2 consecutive failures -> 5 min pause. */
         const val BREAKER_FAILURES = 2
         // v1.7.6-fix Carbon: short pause + manual retry button,

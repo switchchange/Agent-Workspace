@@ -225,7 +225,12 @@ class WebViewAgentAdapter(
             // WebView before rotation (profile/cookies on disk stay),
             // so a wedged giant-thread renderer cannot block JS.
             if (sessionManager.isRotatePending(agentId)) {
-                sessionManager.releaseWebView(agentId)
+                // v1.7.16 Carbon low: destroy ALL pooled WebViews
+                // (sessions/cookies on disk stay for every agent)
+                // and cool down 3s so Waydroid reaps the old
+                // sandboxed renderer before a fresh one attaches.
+                sessionManager.releaseAllWebViews()
+                delay(3_000L)
             }
             val timedResult = withTimeoutOrNull(timeoutMillis) {
                 sessionManager.withHeadlessWebView(agentId) { webView ->
@@ -722,7 +727,23 @@ class WebViewAgentAdapter(
             val u = java.net.URI(targetUrl); "${u.scheme}://${u.host}"
         }.getOrDefault("https://muse.ai")
         withContext(Dispatchers.Main) { runCatching { webView.stopLoading() } }
-        loadAndWait(webView, "about:blank")
+        // v1.7.16 Carbon low: local static render test first
+        // (no network). JS silence here = renderer attach failure
+        // in Waydroid, not a muse.ai problem.
+        withContext(Dispatchers.Main) {
+            runCatching {
+                webView.loadDataWithBaseURL(
+                    origin, "<html><body><h1>OK</h1></body></html>",
+                    "text/html", "UTF-8", null,
+                )
+            }
+        }
+        delay(1_500L)
+        val localHb = evalJson(webView, "JSON.stringify({ok:true})", 5_000L)
+        if (localHb.optBoolean("evalTimeout", false)) {
+            lastRotationTelemetry = "rotate=renderer_attach_failed localHbTimeout=1 oldUrl=$oldUrl"
+            return null
+        }
         loadAndWait(webView, "$origin/thread/new")
         // Heartbeat with SPA warmup window (probe every 1s, 10s max).
         var hbMs = -1L
@@ -742,10 +763,33 @@ class WebViewAgentAdapter(
             return null
         }
         if (sessionManager.isBareChatRoot(now)) {
-            withContext(Dispatchers.Main) { runCatching { webView.stopLoading() } }
+            // v1.7.16 Carbon low: SPA may redirect /thread/new to
+            // /chat; accept it once render is healthy and click
+            // New Chat via DOM, then require an empty composer.
+            var clicked = false
+            var label = ""
+            repeat(8) {
+                if (!clicked) {
+                    val probe = evalJson(webView, buildNewChatClickJs(), 2_500L)
+                    clicked = probe.optBoolean("clicked", false)
+                    label = probe.optString("label", "")
+                    if (!clicked) delay(800L)
+                }
+            }
+            if (!clicked) {
+                lastRotationTelemetry =
+                    "rotate=redirected_to_bare_chat_no_newchat hbMs=$hbMs url=$now oldUrl=$oldUrl"
+                return null
+            }
+            val rotated = waitRotatedThread(webView, oldUrl)
+            if (rotated == null) {
+                lastRotationTelemetry =
+                    "rotate=newchat_clicked_not_empty hbMs=$hbMs label=$label url=${currentUrl(webView).orEmpty()}"
+                return null
+            }
             lastRotationTelemetry =
-                "rotate=redirected_to_bare_chat hbMs=$hbMs url=$now oldUrl=$oldUrl"
-            return null
+                "rotate=ok_via_newchat_click hbMs=$hbMs label=$label newUrl=$rotated"
+            return rotated
         }
         if (!sessionManager.isNewThreadDraftUrl(now) && !sessionManager.isThreadUrl(now)) {
             lastRotationTelemetry = "rotate=url_not_thread hbMs=$hbMs url=$now oldUrl=$oldUrl"
