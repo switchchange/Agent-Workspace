@@ -631,9 +631,16 @@ class OfficeViewModel @Inject constructor(
             // instruksi untuk mandor, bukan dispatch massal ke semua
             // mention (bug terbukti 15 Des: relay tidak jalan, semua
             // agen didispatch sendiri-sendiri).
-            val mandorAgent = agentTargets.firstOrNull {
-                it.name.equals("Planner", ignoreCase = true)
-            } ?: agentTargets.firstOrNull()
+            // Konsultasi Carbon low 15 Des: @all = broadcast biasa,
+            // jangan masuk relay (fan-out 14 agen). Relay hanya bila
+            // kata kunci mandor/autopilot/relay eksplisit di prompt.
+            val mandorAgent = if (trimmed.contains("@all", ignoreCase = true)) {
+                null
+            } else {
+                agentTargets.firstOrNull {
+                    it.name.equals("Planner", ignoreCase = true)
+                } ?: agentTargets.firstOrNull()
+            }
             if (mandorAgent != null && relayKeywords.any {
                     trimmed.contains(it, ignoreCase = true)
                 } && relayJob?.isActive != true) {
@@ -1063,7 +1070,17 @@ class OfficeViewModel @Inject constructor(
                         senderId = agent.id,
                         senderName = agent.name,
                         senderType = "agent",
-                        body = outcome.text ?: "(agent replied with no text)",
+                        // Konsultasi Carbon low 15 Des bug4: tag
+                        // DELEGASI bocor di pesan mandor relay
+                        // disaring dari chat (tidak dieksekusi relay).
+                        body = (outcome.text ?: "(agent replied with no text)").let { t ->
+                            if (relayMode) {
+                                t.replace(
+                                    Regex("\\[\\[\\s*DELEGASI\\s*:[^\\]]*\\]\\]", RegexOption.IGNORE_CASE),
+                                    "",
+                                ).trim().ifBlank { t }
+                            } else t
+                        },
                         createdAtMillis = now,
                     ),
                 )
@@ -1440,6 +1457,32 @@ class OfficeViewModel @Inject constructor(
                     null,
                 )
                 stages = outcomeText(planOutcome)?.let { parseRelayStages(it, mandor) }.orEmpty()
+            }
+            // Konsultasi Carbon low 15 Des bug3: batas tahap dari
+            // perintah Master ditegakkan parser, bukan cuma prompt.
+            // Mandor pernah membuat 4 tahap padahal diminta tepat 1.
+            val requestedStages = Regex(
+                "tepat\\s+(\\d+)\\s+tahap", RegexOption.IGNORE_CASE,
+            ).find(userPrompt)?.groupValues?.get(1)?.toIntOrNull()
+            if (requestedStages != null && stages.size > requestedStages &&
+                !relayStopRequested
+            ) {
+                postSystemMessage(
+                    channelId,
+                    "Relay: rencana mandor ${stages.size} tahap melebihi batas Master " +
+                        "tepat $requestedStages tahap, mandor diminta ulang sekali.",
+                )
+                planOutcome = dispatchRelayAgent(
+                    channelId, mandor,
+                    "SYSTEM ERROR: kamu membuat ${stages.size} tahap, batas Master tepat " +
+                        "$requestedStages tahap. Tulis ulang HANYA $requestedStages baris " +
+                        "[[TAHAP n | @NamaAgen | tugas singkat | selesai bila: kriteria]], " +
+                        "agen hanya dari tim: $teamList. Perintah Master: $userPrompt",
+                    null,
+                )
+                val reparsed = outcomeText(planOutcome)
+                    ?.let { parseRelayStages(it, mandor) }.orEmpty()
+                if (reparsed.isNotEmpty()) stages = reparsed.take(requestedStages)
             }
             if (stages.isEmpty()) {
                 transitionTicket(indukId, TicketState.BLOCKED, "rencana mandor gagal di-parse 2x")

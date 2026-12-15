@@ -393,6 +393,11 @@ class WebViewAgentAdapter(
                         var lastBodyDelta = 0
                         var lastAnchorCount = 0
                         var lastTextLenSeen = 0
+                        var lastMsgCount = 0
+                        var lastComposerLen = 0
+                        var lastUrlSeen = ""
+                        var lastComposerMarker = false
+                        var lastSendDisabled = true
                         var lastText = ""
                         var stableSince = 0L
                         while (System.currentTimeMillis() < streamDeadline) {
@@ -481,6 +486,11 @@ class WebViewAgentAdapter(
                             lastBodyDelta = bodyDelta
                             lastAnchorCount = poll.optInt("anchorCount", 0)
                             lastTextLenSeen = poll.optInt("lastTextLen", 0)
+                            lastMsgCount = poll.optInt("messageCount", 0)
+                            lastComposerLen = poll.optInt("composerLen", 0)
+                            lastUrlSeen = poll.optString("url", "").take(90)
+                            lastComposerMarker = poll.optBoolean("composerHasMarker", false)
+                            lastSendDisabled = poll.optBoolean("sendDisabled", true)
                             val progressLen = maxOf(reply.length, bodyDelta)
                             if (progressLen > lastProgressLen) {
                                 lastProgressLen = progressLen
@@ -570,7 +580,7 @@ class WebViewAgentAdapter(
                         }
                         // Stream cap hit. Prompt is already in DOM, so a
                         // resend would duplicate it: fail closed instead.
-                        return@withHeadlessWebView fail(startedMillis, "stale_reply: balasan segar tidak terbukti (ACK/hash/panjang gagal) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming sumber=$lastReplySource ack=$lastHasAck alasan=$lastStaleReason kode=${if (lastReplySource == "none") "TIMEOUT_NO_BUBBLE_AFTER_ANCHOR" else "TIMEOUT_GUARD_UNVERIFIED"} bodyDelta=$lastBodyDelta anchorCount=$lastAnchorCount lastTextLen=$lastTextLenSeen promptDobel=0]")
+                        return@withHeadlessWebView fail(startedMillis, "stale_reply: balasan segar tidak terbukti (ACK/hash/panjang gagal) [telemetri streamMs=${System.currentTimeMillis() - streamStarted} capMs=$streamCap polls=$streamPolls maxReplyLen=$streamMaxReplyLen streaming=$lastStreaming sumber=$lastReplySource ack=$lastHasAck alasan=$lastStaleReason kode=${if (lastReplySource == "none") "TIMEOUT_NO_BUBBLE_AFTER_ANCHOR" else "TIMEOUT_GUARD_UNVERIFIED"} bodyDelta=$lastBodyDelta anchorCount=$lastAnchorCount lastTextLen=$lastTextLenSeen msgCount=$lastMsgCount composerLen=$lastComposerLen composerMarker=$lastComposerMarker sendDisabled=$lastSendDisabled url=$lastUrlSeen promptDobel=0]")
                     }
                     @Suppress("UNREACHABLE_CODE")
                     fail(startedMillis, "timeout")
@@ -772,9 +782,23 @@ class WebViewAgentAdapter(
             // list mounts the newest turn before we inspect.
             try {
               window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
-              var scrollers = document.querySelectorAll('main, [class*="scroll" i]');
-              for (var sci = 0; sci < scrollers.length; sci++) {
-                scrollers[sci].scrollTop = scrollers[sci].scrollHeight;
+              // v1.7.9: scroll EVERY scrollable element to bottom,
+              // not only main/[class*=scroll]: the chat list is a
+              // virtualized inner container, and when it is not
+              // scrolled the newest turn never mounts (anchorCount
+              // drops to 0, reply invisible, stale_reply turn 2).
+              var all = document.querySelectorAll('div, main, section, ul');
+              for (var sci = 0; sci < all.length; sci++) {
+                var el = all[sci];
+                if (el.scrollHeight > el.clientHeight + 40 && el.clientHeight > 80) {
+                  el.scrollTop = el.scrollHeight;
+                }
+              }
+              // Konsultasi Carbon low 15 Des: scroll bubble terakhir
+              // ke viewport supaya container virtualized me-mount
+              // turn terbaru (jangan cuma scroll sidebar).
+              if (nodes.length > 0) {
+                nodes[nodes.length - 1].scrollIntoView({ block: 'end' });
               }
             } catch (e) {}
             function textHash(t) {
@@ -942,6 +966,12 @@ class WebViewAgentAdapter(
               bodyTextLen: document.body ? (document.body.innerText || '').length : 0,
               lastTextLen: lastText.length,
               composerLen: composer ? ((composer.value || composer.innerText || '').length) : 0,
+              composerHasMarker: anchorInComposer,
+              sendDisabled: (function() {
+                var b = document.querySelector(
+                  'button[data-testid*="send" i], button[aria-label*="Send" i], button[aria-label*="Kirim" i]');
+                return b ? (!!b.disabled || b.getAttribute('aria-disabled') === 'true') : true;
+              })(),
               hasLoginCta: !!document.querySelector('a[href*="/login" i], button[data-testid*="login" i]'),
               hasCaptcha: !!document.querySelector('iframe[src*="captcha" i], [class*="captcha" i], [class*="turnstile" i]'),
               visibility: document.visibilityState || '', innerWidth: window.innerWidth || 0,
@@ -1061,6 +1091,24 @@ class WebViewAgentAdapter(
                 }
                 if (sendBtn) {
                   sendBtn.click();
+                  // Konsultasi Carbon low 15 Des bug2 turn2: React
+                  // bisa belum mengaktifkan Send saat klik pertama.
+                  // Klik ulang tertunda bila prompt masih di composer.
+                  setTimeout(function() {
+                    var still = isField ? (input.value || '') : (input.innerText || '');
+                    if (still.indexOf(text.substring(0, 24)) >= 0) {
+                      input.focus();
+                      input.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+                      for (var k2 = 0; k2 < sendSelectors.length; k2++) {
+                        var cand2 = document.querySelectorAll(sendSelectors[k2]);
+                        for (var m2 = 0; m2 < cand2.length; m2++) {
+                          if (visible(cand2[m2]) && cand2[m2].getAttribute('aria-disabled') !== 'true') {
+                            cand2[m2].click(); return;
+                          }
+                        }
+                      }
+                    }
+                  }, 500);
                 } else {
                   ['keydown', 'keypress', 'keyup'].forEach(function(type) {
                     input.dispatchEvent(new KeyboardEvent(type, {
