@@ -462,7 +462,7 @@ class WebViewAgentAdapter(
                             // mid-stream must not stall the relay.
                             sessionManager.scanAutoApprove(webView, agentId)
                             val poll = evalJson(webView, buildInspectJs(marker, scroll = streamPolls % 4 == 0))
-                            lastTelemetry.set("phase=STREAM elapsedMs=${System.currentTimeMillis() - startedMillis} streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls anchorCount=${poll.optInt("anchorCount", 0)} composerLen=${poll.optInt("composerLen", 0)} composerMarker=${poll.optBoolean("composerHasMarker", false)} sendDisabled=${poll.optBoolean("sendDisabled", true)} msgCount=${poll.optInt("messageCount", 0)} bodyDelta=${poll.optInt("bodyTextLen", 0) - baselineBodyLen} url=${poll.optString("url", "").take(90)}")
+                            lastTelemetry.set("phase=STREAM elapsedMs=${System.currentTimeMillis() - startedMillis} streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls anchorCount=${poll.optInt("anchorCount", 0)} composerLen=${poll.optInt("composerLen", 0)} composerMarker=${poll.optBoolean("composerHasMarker", false)} sendDisabled=${poll.optBoolean("sendDisabled", true)} msgCount=${poll.optInt("messageCount", 0)} bodyDelta=${poll.optInt("bodyTextLen", 0) - baselineBodyLen} rawBodyLen=${poll.optInt("rawBodyLen", 0)} iframeCount=${poll.optInt("iframeCount", 0)} shadowCount=${poll.optInt("shadowCount", 0)} ackInRoots=${poll.optBoolean("ackInRoots", false)} wvHash=${System.identityHashCode(webView)} url=${poll.optString("url", "").take(90)}")
                             if (poll.optBoolean("isAuthWall", false)) {
                                 sessionManager.markNeedsLogin(agentId)
                                 return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
@@ -987,14 +987,53 @@ class WebViewAgentAdapter(
             // (document order, bebas duplikat), ambil 24 node ekor
             // saja. Hapus dedup O(N^2)+sort compareDocumentPosition
             // yang menggantung di thread histori raksasa.
-            var allNodes = document.querySelectorAll(
+            // v1.7.21 Carbon low: UI desktop muse.ai bisa membungkus
+            // chat di iframe/Shadow DOM; query top-frame saja memberi
+            // anchorCount=0 + bodyDelta=0 walau balasan ada. Telusuri
+            // semua root (document, shadowRoot, iframe same-origin).
+            var roots = [document];
+            var iframeCount = 0;
+            var shadowCount = 0;
+            try {
+              var frames = document.querySelectorAll('iframe');
+              iframeCount = frames.length;
+              for (var fi = 0; fi < frames.length; fi++) {
+                try {
+                  var fd = frames[fi].contentDocument;
+                  if (fd && fd.body) roots.push(fd);
+                } catch (e) {}
+              }
+              var allEls = document.querySelectorAll('*');
+              var elCap = Math.min(allEls.length, 4000);
+              for (var ei = 0; ei < elCap; ei++) {
+                if (allEls[ei].shadowRoot) { shadowCount++; roots.push(allEls[ei].shadowRoot); }
+              }
+            } catch (e) {}
+            var nodeSel =
               '[data-message-author-role="assistant"], [data-role="assistant"], ' +
               '[class*="assistant-message" i], [class*="agent-message" i], ' +
               '[class*="ai-message" i], [class*="bot-message" i], ' +
-              'main article');
+              'main article';
+            var allNodes = [];
+            for (var ri = 0; ri < roots.length; ri++) {
+              try {
+                var found = roots[ri].querySelectorAll(nodeSel);
+                for (var fj = 0; fj < found.length; fj++) allNodes.push(found[fj]);
+              } catch (e) {}
+            }
             var totalMsgCount = allNodes.length;
             var nodes = [];
             for (var ti = Math.max(0, totalMsgCount - 24); ti < totalMsgCount; ti++) nodes.push(allNodes[ti]);
+            var rawBodyLen = 0;
+            var rootsText = '';
+            for (var rj = 0; rj < roots.length; rj++) {
+              try {
+                var rt = roots[rj].body ? (roots[rj].body.innerText || '') :
+                  (roots[rj].textContent || '');
+                rawBodyLen += rt.length;
+                if (rootsText.length < 120000) rootsText += '\n' + rt;
+              } catch (e) {}
+            }
             // v1.7.10 Carbon low: auto-scroll HANYA fase stream
             // tiap 4 poll, satu container chat saja, tanpa
             // scrollIntoView/scroll-semua (layout thrashing +
@@ -1137,7 +1176,10 @@ class WebViewAgentAdapter(
             // reply, so extracting from it in body text is proof of
             // freshness even when anchorCount drops to 0.
             if (!replyText || replyText.indexOf('[ACK:' + marker + ']') < 0) {
-              var bodyText = nodes.map(function(n){ return n.textContent || ''; }).join('\n');
+              // v1.7.21: cari ACK juga di teks seluruh root
+              // (desktop DOM tidak selalu kena selector node).
+              var bodyText = nodes.map(function(n){ return n.textContent || ''; }).join('\n') +
+                '\n' + rootsText;
               var ackTag2 = '[ACK:' + marker + ']';
               var ai2 = bodyText.lastIndexOf(ackTag2);
               if (ai2 >= 0) {
@@ -1173,6 +1215,8 @@ class WebViewAgentAdapter(
               lastText: lastText,
               anchorFound: !!anchor, anchorInComposer: anchorInComposer, anchorCount: anchorCount,
               bodyTextLen: nodes.reduce(function(a,n){ return a + (n.textContent || '').length; }, 0),
+              rawBodyLen: rawBodyLen, iframeCount: iframeCount, shadowCount: shadowCount,
+              ackInRoots: rootsText.indexOf('[ACK:' + marker + ']') >= 0,
               lastTextLen: lastText.length,
               composerLen: composer ? ((composer.value || composer.textContent || '').length) : 0,
               composerHasMarker: anchorInComposer,
