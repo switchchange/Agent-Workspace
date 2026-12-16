@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 36 // v1.7.18 fix Kirim landscape+keyboard: hapus dobel ime insets, sembunyikan baris sekunder saat keyboard tampil (16 Des 2026)
-        versionName = "1.7.18"
+        versionCode = 37 // v1.7.19 fix Kirim landscape+keyboard: mode compact maxHeight<420dp, sembunyikan banner+tab+baris sekunder (16 Des 2026)
+        versionName = "1.7.19"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

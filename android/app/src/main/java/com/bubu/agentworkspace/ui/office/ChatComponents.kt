@@ -165,6 +165,9 @@ fun MentionChip(mention: MentionTarget) {
 
 @Composable
 fun StickyComposer(
+    /** v1.7.19: true saat tinggi window sempit (landscape+keyboard);
+     * baris sekunder disembunyikan supaya Kirim selalu muat. */
+    compact: Boolean = false,
     replyingTo: String?,
     onCancelReply: () -> Unit,
     onSend: (String, List<ComposerAttachment>) -> Unit,
@@ -219,7 +222,10 @@ fun StickyComposer(
     // Jadi insets tidak ditambah lagi di sini. Saat keyboard tampil,
     // baris sekunder (quick prompt, mention, File/Tiket) disembunyikan
     // sementara supaya baris textfield+Kirim selalu muat utuh.
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    // imeVisible tetap dicek untuk perangkat edge-to-edge; di setup
+    // adjustResize decor-fits insets ime terbaca 0, jadi penentu utama
+    // adalah compact dari tinggi BoxWithConstraints Office (v1.7.19).
+    val imeVisible = compact || WindowInsets.ime.getBottom(LocalDensity.current) > 0
     Column(modifier.fillMaxWidth().padding(8.dp)) {
         if (replyingTo != null) {
             Row {

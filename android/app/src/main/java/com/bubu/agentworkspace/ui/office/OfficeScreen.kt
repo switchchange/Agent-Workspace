@@ -140,6 +140,15 @@ fun OfficeScreen(
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val isCompactPhone = maxWidth < 600.dp
+        // v1.7.19 fix Kirim landscape+keyboard (konsultasi Carbon low 16 Des):
+        // adjustResize menyusutkan window di atas keyboard dan mengonsumsi
+        // WindowInsets.ime (terbaca 0), jadi deteksi keyboard lewat insets
+        // tidak jalan. Tinggi bersih BoxWithConstraints ini yang andal:
+        // landscape+keyboard sisa ~258dp, landscape normal ~607dp,
+        // portrait+keyboard ~707dp. Di bawah 420dp masuk mode compact:
+        // banner moderator + tab row + baris sekunder composer disembunyikan
+        // sementara supaya textfield+Kirim selalu muat utuh dan bisa ditap.
+        val isTightHeight = maxHeight < 420.dp
 
         Row(Modifier.fillMaxSize()) {
             if (!isCompactPhone) {
@@ -190,7 +199,8 @@ fun OfficeScreen(
                 }
 
                 // Moderator banner (audit v1.1 priority #6)
-                if (selected != null) {
+                // v1.7.19: sembunyi saat tinggi sempit (landscape+keyboard).
+                if (selected != null && !isTightHeight) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = LocalDialogAlpha.current),
                         shape = MaterialTheme.shapes.small,
@@ -324,7 +334,8 @@ fun OfficeScreen(
                     }
                 }
 
-                ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp, containerColor = Color.Transparent) {
+                // v1.7.19: tab row sembunyi saat tinggi sempit.
+                if (!isTightHeight) ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp, containerColor = Color.Transparent) {
                     Tab(selected = tab == 0, onClick = { tab = 0 }, modifier = Modifier.height(56.dp), text = { Text("Chat") })
                     Tab(selected = tab == 1, onClick = { tab = 1 }, modifier = Modifier.height(56.dp), text = { Text("Tasks") })
                     Tab(selected = tab == 2, onClick = { tab = 2 }, modifier = Modifier.height(56.dp), text = { Text(if (isIndonesian) "Antrean" else "Queue") })
@@ -343,6 +354,7 @@ fun OfficeScreen(
                             modifier = Modifier.weight(1f),
                         )
                         StickyComposer(
+                            compact = isTightHeight,
                             replyingTo = state.replyToId,
                             onCancelReply = { viewModel.cancelReply() },
                             onSend = { body, attachments ->
