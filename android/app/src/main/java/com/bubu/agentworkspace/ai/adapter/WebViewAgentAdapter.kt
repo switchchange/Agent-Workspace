@@ -1192,17 +1192,22 @@ class WebViewAgentAdapter(
               // menyeret sidebar/composer sesudah balasan.
               var ackTag2 = '[ACK:' + marker + ']';
               var endTag2 = '[END:' + marker + ']';
-              var hitNode = null;
+              var hitNodes = [];
               for (var rj2 = 0; rj2 < roots.length; rj2++) {
                 try {
                   var walker = document.createTreeWalker(roots[rj2], NodeFilter.SHOW_TEXT);
                   var wn;
                   while ((wn = walker.nextNode())) {
-                    if (wn.nodeValue && wn.nodeValue.indexOf(ackTag2) >= 0 &&
-                        wn.nodeValue.indexOf('[REQ:' + marker + ']') < 0) hitNode = wn;
+                    if (wn.nodeValue && wn.nodeValue.indexOf(ackTag2) >= 0) hitNodes.push(wn);
                   }
                 } catch (e) {}
               }
+              // v1.7.23: token ACK juga ada di bubble prompt user
+              // (instruksi format). Lewati hit yang kontainernya
+              // memuat [REQ:marker] / teks instruksi, ambil hit
+              // balasan asisten yang bersih, dari yang terakhir.
+              for (var hi2 = hitNodes.length - 1; hi2 >= 0 && !replyText; hi2--) {
+              var hitNode = hitNodes[hi2];
               if (hitNode && hitNode.parentElement) {
                 var uiTags = { MAIN:1, ASIDE:1, NAV:1, HEADER:1, FOOTER:1, BODY:1, FORM:1 };
                 var box = hitNode.parentElement;
@@ -1219,15 +1224,24 @@ class WebViewAgentAdapter(
                   box = par;
                 }
                 var boxText = box.innerText || box.textContent || '';
-                boxLen = boxText.length;
-                var aiB = boxText.lastIndexOf(ackTag2);
-                if (aiB >= 0) {
-                  var tailB = boxText.substring(aiB, aiB + 6000);
-                  var endB = tailB.indexOf(endTag2);
-                  if (endB > 0) tailB = tailB.substring(0, endB + endTag2.length);
-                  tailB = tailB.trim();
-                  if (tailB.length > 20) { replyText = tailB; replySource = 'ack-box'; extractMode = 'ack_bounded_box'; }
+                if (boxText.indexOf('[REQ:' + marker + ']') >= 0 ||
+                    boxText.indexOf('Wajib awali baris pertama') >= 0) {
+                  stopReason = 'prompt_echo_skip';
+                } else {
+                  boxLen = boxText.length;
+                  var aiB = boxText.lastIndexOf(ackTag2);
+                  if (aiB >= 0) {
+                    var tailB = boxText.substring(aiB, aiB + 6000);
+                    var endB = tailB.indexOf(endTag2);
+                    if (endB > 0) tailB = tailB.substring(0, endB + endTag2.length);
+                    tailB = tailB.trim();
+                    if (tailB.length > 20 &&
+                        tailB.indexOf('wajib akhiri baris terakhir') < 0) {
+                      replyText = tailB; replySource = 'ack-box'; extractMode = 'ack_bounded_box';
+                    }
+                  }
                 }
+              }
               }
               if (!replyText || replyText.indexOf(ackTag2) < 0) {
                 // Cadangan terakhir v1.7.21, tetap potong di END.
@@ -1241,7 +1255,10 @@ class WebViewAgentAdapter(
                   var nextReq = tail.indexOf('[REQ:', ackTag2.length);
                   if (nextReq > 0) tail = tail.substring(0, nextReq);
                   tail = tail.trim();
-                  if (tail.length > 20) { replyText = tail; replySource = 'body-ack'; extractMode = 'root_concat_legacy'; }
+                  if (tail.length > 20 && tail.indexOf('wajib akhiri baris terakhir') < 0 &&
+                      tail.indexOf('Wajib awali baris pertama') < 0) {
+                    replyText = tail; replySource = 'body-ack'; extractMode = 'root_concat_legacy';
+                  }
                 }
               }
             }

@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 40 // v1.7.22 isolasi kontainer ACK, anti bocor sidebar (16 Des 2026)
-        versionName = "1.7.22"
+        versionCode = 41 // v1.7.23 lewati bubble prompt ACK (16 Des 2026)
+        versionName = "1.7.23"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
