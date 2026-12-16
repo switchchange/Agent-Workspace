@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 41 // v1.7.23 lewati bubble prompt ACK (16 Des 2026)
-        versionName = "1.7.23"
+        versionCode = 42 // v1.7.23 lewati bubble prompt ACK (16 Des 2026)
+        versionName = "1.7.24"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

@@ -1542,7 +1542,7 @@ class OfficeViewModel @Inject constructor(
                         append("Tugas relay tahap ${idx + 1}/${stages.size} dari mandor @${mandor.name}: $currentTask\n")
                         append("Selesai bila: ${stage.doneWhen}\n")
                         if (lastResult.isNotBlank()) {
-                            append("Hasil tahap sebelumnya: ${lastResult.take(900)}\n")
+                            append("Hasil tahap sebelumnya: ${capForPrompt(lastResult, 3500)}\n")
                         }
                         append("Perintah Master: $userPrompt\n")
                         append("Kerjakan sesuai peranmu, jawab substantif dan konkret. ")
@@ -1632,7 +1632,7 @@ class OfficeViewModel @Inject constructor(
                         "LANJUT" -> {
                             transitionTicket(childId, TicketState.DONE, "putusan mandor LANJUT")
                             transitionTicket(childId, TicketState.STAMPED, "tahap relay selesai")
-                            stageResults += "Tahap ${idx + 1} @${currentAgent.name}: ${resultText.take(700)}"
+                            stageResults += "Tahap ${idx + 1} @${currentAgent.name}: ${capForPrompt(resultText, 2000)}"
                             lastResult = resultText
                             stageDone = true
                         }
@@ -1640,7 +1640,7 @@ class OfficeViewModel @Inject constructor(
                             rev++
                             currentTask = stage.task +
                                 "\nCatatan revisi mandor ($rev/2): ${decision.note}" +
-                                "\nHasil sebelumnya yang harus diperbaiki: ${resultText.take(700)}"
+                                "\nHasil sebelumnya yang harus diperbaiki: ${capForPrompt(resultText, 2500)}"
                             postSystemMessage(channelId, "Relay revisi $rev/2 tahap ${idx + 1} ke agen sama @${currentAgent.name}, hasil balik ke mandor lagi.")
                             continue
                         } else {
@@ -1664,7 +1664,7 @@ class OfficeViewModel @Inject constructor(
             setRelayProgress("Relay ${stages.size}/${stages.size} tahap stamped — mandor menyusun FINAL…")
             val finalPrompt = """
                 Semua tahap relay selesai dan stamped. Hasil tiap tahap:
-                ${stageResults.joinToString("\n")}
+                ${capForPrompt(stageResults.joinToString("\n"), 5000)}
                 Perintah Master: $userPrompt
                 Susun hasil final untuk Master. Balas dengan format persis:
                 [[FINAL | hasil final lengkap dan konkret untuk Master]]
@@ -1675,7 +1675,7 @@ class OfficeViewModel @Inject constructor(
                 finalOutcome = dispatchRelayAgent(
                     channelId, mandor,
                     "Format FINAL tadi tidak valid. Balas HANYA: [[FINAL | hasil final untuk Master]] " +
-                        "berdasarkan hasil tahap: ${stageResults.joinToString(" ; ").take(1500)}",
+                        "berdasarkan hasil tahap: ${capForPrompt(stageResults.joinToString(" ; "), 5000)}",
                     null,
                 )
                 finalText = outcomeText(finalOutcome)?.let { parseRelayFinal(it) }
@@ -1722,6 +1722,22 @@ class OfficeViewModel @Inject constructor(
         }
     }
 
+    // v1.7.24: cap hasil pekerja untuk prompt WebView; penanda potong wajib
+    // supaya mandor tidak salah vonis REVISI karena hasil terpotong sistem
+    // (konsultasi Gemini Carbon low 16 Des 2026, tahap DevOps).
+    private fun capForPrompt(text: String, maxChars: Int, keepTailChars: Int = 0): String {
+        if (text.length <= maxChars) return text
+        if (keepTailChars > 0 && maxChars > keepTailChars + 100) {
+            val headChars = maxChars - keepTailChars
+            return text.take(headChars) +
+                "\n...[dipotong sistem: menampilkan $headChars awal + $keepTailChars akhir " +
+                "dari total ${text.length} karakter, bagian tengah tidak ditampilkan]...\n" +
+                text.takeLast(keepTailChars)
+        }
+        return text.take(maxChars) +
+            "\n...[hasil dipotong sistem di $maxChars dari ${text.length} karakter]"
+    }
+
     private suspend fun askMandorDecision(
         channelId: String, mandor: Agent, step: Int, total: Int,
         worker: Agent, doneWhen: String, resultText: String, rev: Int,
@@ -1729,7 +1745,7 @@ class OfficeViewModel @Inject constructor(
         val prompt = """
             Hasil tahap $step/$total dari @${worker.name} (revisi $rev/2) balik kepadamu sebagai mandor.
             Selesai bila: $doneWhen
-            Hasil: ${resultText.take(700)}
+            Hasil: ${capForPrompt(resultText, 4500, keepTailChars = 800)}
             Nilai hasil itu. Balas satu tag persis di awal, lalu satu kalimat alasan singkat sesudahnya:
             [[PUTUSAN: LANJUT]] hasil memenuhi kriteria tahap ini, atau
             [[PUTUSAN: REVISI | catatan perbaikan konkret]] perlu diperbaiki agen sama, atau
