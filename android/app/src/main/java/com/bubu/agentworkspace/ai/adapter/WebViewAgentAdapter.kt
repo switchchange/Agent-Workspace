@@ -367,6 +367,12 @@ class WebViewAgentAdapter(
                         var anchorSeenSince = 0L
                         var anchorInComposer = false
                         var sendRetries = 0
+                        // v1.7.25 Carbon low: snapshot poll ACK terakhir
+                        // untuk verifikasi terkirim vs baseline.
+                        var ackMsgCount = baselineMessageCount
+                        var ackBodyLen = baselineBodyLen
+                        var ackComposerLen = 0
+                        var ackStreaming = false
                         while (System.currentTimeMillis() < ackDeadline) {
                             delay(POLL_INTERVAL_MILLIS)
                             ackPolls++
@@ -381,6 +387,10 @@ class WebViewAgentAdapter(
                             }
                             anchorSeen = poll.optBoolean("anchorFound", false)
                             anchorInComposer = poll.optBoolean("anchorInComposer", false)
+                            ackMsgCount = poll.optInt("messageCount", baselineMessageCount)
+                            ackBodyLen = poll.optInt("bodyTextLen", baselineBodyLen)
+                            ackComposerLen = poll.optInt("composerLen", 0)
+                            ackStreaming = poll.optBoolean("streaming", false)
                             // v1.7.4 fase verify (konsep broadcast
                             // detect-insert-send-verify): marker masih
                             // di composer = prompt BELUM terkirim
@@ -419,18 +429,29 @@ class WebViewAgentAdapter(
                                 break
                             }
                         }
-                        if (!acked && !anchorSeen && attempt < 2 && anchorInComposer) {
-                            // v1.7.10: resend hanya bila marker masih
-                            // di composer (belum terkirim). Composer
-                            // kosong = sudah terkirim, jangan dobel.
+                        // v1.7.25 Carbon low (kasus DevOps 16 Des):
+                        // composer kosong BUKAN bukti terkirim. Thread
+                        // terbukti utuh (msg/body tidak berubah, tidak
+                        // streaming) = insert/submit gagal diam-diam,
+                        // aman re-insert sekali, lalu fail cepat —
+                        // jangan bakar 100 detik stream-empty.
+                        val ackBodyDelta = ackBodyLen - baselineBodyLen
+                        val threadUntouched = !anchorSeen && !ackStreaming &&
+                            ackMsgCount <= baselineMessageCount && ackBodyDelta < 8
+                        if (!acked && threadUntouched && attempt < 2) {
                             submitted = false
                             continue
                         }
-                        if (!acked && !anchorSeen && anchorInComposer) {
-                            return@withHeadlessWebView fail(startedMillis, "webview_submit_stuck [telemetri ackMs=${System.currentTimeMillis() - ackStarted} polls=$ackPolls maxReplyLen=$ackMaxReplyLen anchor=$anchorSeen anchorInComposer=$anchorInComposer sendRetries=$sendRetries ${lastTelemetry.get()}]")
+                        if (!acked && threadUntouched) {
+                            val code = if (anchorInComposer || ackComposerLen > 0) {
+                                "webview_submit_stuck"
+                            } else {
+                                "webview_ack_unverified"
+                            }
+                            return@withHeadlessWebView fail(startedMillis, "$code [telemetri ackMs=${System.currentTimeMillis() - ackStarted} polls=$ackPolls attempts=$attempt maxReplyLen=$ackMaxReplyLen anchor=$anchorSeen anchorInComposer=$anchorInComposer sendRetries=$sendRetries msgBase=$baselineMessageCount msgNow=$ackMsgCount bodyBase=$baselineBodyLen bodyNow=$ackBodyLen bodyDelta=$ackBodyDelta compLen=$ackComposerLen streaming=$ackStreaming ${lastTelemetry.get()}]")
                         }
-                        // !acked && !anchorSeen && !anchorInComposer:
-                        // prompt sudah keluar composer -> fase stream.
+                        // Ada bukti thread berubah (anchor/streaming/
+                        // msg/body naik) -> prompt terkirim, fase stream.
                         // Phase 2: streaming, 800ms poll, 120s hard cap,
                         // done = stable 2.5s + generating indicator gone.
                         val streamStarted = System.currentTimeMillis()
