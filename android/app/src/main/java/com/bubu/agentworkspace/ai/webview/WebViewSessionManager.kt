@@ -3,9 +3,11 @@ package com.bubu.agentworkspace.ai.webview
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
+import android.os.Message
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebViewClient
 import android.webkit.CookieManager
 import android.webkit.WebSettings
@@ -16,6 +18,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.bubu.agentworkspace.domain.model.Provider
 import com.bubu.agentworkspace.domain.model.WebSessionStatus
+import com.bubu.agentworkspace.domain.usecase.AuditLogger
 import com.bubu.agentworkspace.security.ApiKeyStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -59,6 +62,7 @@ import org.json.JSONObject
 class WebViewSessionManager @Inject constructor(
     @ApplicationContext private val appContext: Context,
     private val apiKeyStore: ApiKeyStore,
+    private val auditLogger: AuditLogger,
 ) {
     companion object {
         const val IDLE_EVICT_MILLIS = 120_000L
@@ -70,6 +74,16 @@ class WebViewSessionManager @Inject constructor(
         // mandor is never blocked a full 5 minutes silently.
         const val BREAKER_PAUSE_MILLIS = 90_000L
         private const val COOKIE_VAULT_PREFIX = "webcookie_"
+        /**
+         * Desktop user-agent so muse.ai serves the real desktop UI.
+         * The previous mobile UA (Android marker stripped) made muse.ai
+         * redirect to the giant Main chat or render a white page during
+         * Planner thread rotation; the desktop UI is what the automation
+         * selectors and the approval cards are built against.
+         */
+        const val DESKTOP_UA =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 " +
+                "(KHTML, like Gecko) Version/18.2 Safari/605.1.15"
     }
 
     data class WebAccountSession(
@@ -201,7 +215,8 @@ class WebViewSessionManager @Inject constructor(
 
     /**
      * Configures a WebView (either visible login WebView or hidden automation WebView)
-     * on the Main thread with isolated profile binding and modern Chrome user-agent.
+     * on the Main thread with isolated profile binding, desktop user-agent,
+     * popup support, and the auto-approve watcher at document start.
      */
     @SuppressLint("SetJavaScriptEnabled")
     fun configureIsolatedWebView(agentId: String, webView: WebView) {
@@ -217,15 +232,108 @@ class WebViewSessionManager @Inject constructor(
             loadsImagesAutomatically = true
             mediaPlaybackRequiresUserGesture = true
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            // Strip Android "; wv" marker so OAuth / modern web AI apps permit login.
-            userAgentString = userAgentString
-                .replace("; wv)", ")")
-                .replace("Version/4.0 ", "")
+            // Desktop UA: muse.ai serves the real desktop UI (the mobile
+            // UA caused Main-chat redirects / white pages in rotation).
+            userAgentString = DESKTOP_UA
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            // Popups on: Muse login and some actions open a new window
+            // (window.open / target=_blank). With these off, onCreateWindow
+            // never fires and the tap silently does nothing.
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = true
         }
         cookieManagerFor(agentId).apply {
             setAcceptCookie(true)
             runCatching { setAcceptThirdPartyCookies(webView, true) }
         }
+        // Auto-approve watcher at document start (muse.ai origins only).
+        // It stays disarmed until native code arms it for a headless turn,
+        // so the interactive login view is never overridden. Without
+        // document-start support the native tick installs it on demand.
+        if (runCatching {
+                WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+            }.getOrDefault(false)
+        ) {
+            runCatching {
+                WebViewCompat.addDocumentStartJavaScript(
+                    webView,
+                    AutoApproveScript.INSTALL_JS,
+                    AutoApproveScript.ORIGINS,
+                )
+            }
+        }
+        // Login/action popups stay in-app on THIS agent's isolated profile,
+        // so the session lands in the right account instead of jumping to
+        // the system browser or vanishing.
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?,
+            ): Boolean {
+                val popup = WebView(appContext)
+                configureIsolatedWebView(agentId, popup)
+                popup.layout(0, 0, 1080, 1920)
+                popup.webViewClient = object : WebViewClient() {
+                    override fun onRenderProcessGone(
+                        v: WebView?,
+                        detail: RenderProcessGoneDetail?,
+                    ): Boolean {
+                        runCatching { popup.destroy() }
+                        return true
+                    }
+                }
+                val transport = resultMsg?.obj as? WebView.WebViewTransport
+                    ?: return false
+                transport.webView = popup
+                resultMsg.sendToTarget()
+                return true
+            }
+        }
+    }
+
+    /**
+     * One native auto-approve tick for a running headless turn: arm the
+     * watcher, scan for an approval card now (JS timers in a hidden
+     * WebView can be throttled), and drain its click log into the audit
+     * log. Fire-and-forget; never blocks the turn's polling.
+     */
+    fun scanAutoApprove(webView: WebView, agentId: String) {
+        runCatching {
+            webView.evaluateJavascript(AutoApproveScript.tickJs()) { raw ->
+                val text = parseJsStringResult(raw) ?: return@evaluateJavascript
+                val arr = runCatching { JSONArray(text) }.getOrNull()
+                    ?: return@evaluateJavascript
+                if (arr.length() == 0) return@evaluateJavascript
+                scope.launch {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val label = item.optString("label", "allow").take(32)
+                        val at = item.optLong("at", System.currentTimeMillis())
+                        runCatching {
+                            auditLogger.log(
+                                action = "webview.auto_approve",
+                                actorId = agentId,
+                                targetId = agentId,
+                                targetType = "agent",
+                                detail = "label=$label",
+                                nowMillis = at,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** evaluateJavascript returns a JSON-encoded string (or "null"). */
+    private fun parseJsStringResult(raw: String?): String? {
+        if (raw.isNullOrBlank() || raw == "null") return null
+        return runCatching {
+            org.json.JSONTokener(raw).nextValue() as? String
+        }.getOrNull()
     }
 
     fun cookieManagerFor(agentId: String): CookieManager {
@@ -519,6 +627,8 @@ class WebViewSessionManager @Inject constructor(
                 pooled.webView.visibility = View.VISIBLE
                 pooled.webView.onResume()
                 pooled.webView.resumeTimers()
+                // A human is driving now: auto-approve must not click.
+                pooled.webView.evaluateJavascript(AutoApproveScript.DISARM_JS, null)
             }
             return pooled.webView to true
         }

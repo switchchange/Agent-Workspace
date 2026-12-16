@@ -369,6 +369,9 @@ class WebViewAgentAdapter(
                         while (System.currentTimeMillis() < ackDeadline) {
                             delay(POLL_INTERVAL_MILLIS)
                             ackPolls++
+                            // Auto-approve tick: an approval card here
+                            // would otherwise stall the agent (bengong).
+                            sessionManager.scanAutoApprove(webView, agentId)
                             val poll = evalJson(webView, buildInspectJs(marker))
                             lastTelemetry.set("phase=ACK_$attempt elapsedMs=${System.currentTimeMillis() - startedMillis} anchorCount=${poll.optInt("anchorCount", 0)} composerLen=${poll.optInt("composerLen", 0)} composerMarker=${poll.optBoolean("composerHasMarker", false)} sendDisabled=${poll.optBoolean("sendDisabled", true)} msgCount=${poll.optInt("messageCount", 0)} bodyLen=${poll.optInt("bodyTextLen", 0)} url=${poll.optString("url", "").take(90)}")
                             if (poll.optBoolean("isAuthWall", false)) {
@@ -455,6 +458,9 @@ class WebViewAgentAdapter(
                         while (System.currentTimeMillis() < streamDeadline) {
                             delay(POLL_INTERVAL_MILLIS)
                             streamPolls++
+                            // Auto-approve tick: tool-approval cards
+                            // mid-stream must not stall the relay.
+                            sessionManager.scanAutoApprove(webView, agentId)
                             val poll = evalJson(webView, buildInspectJs(marker, scroll = streamPolls % 4 == 0))
                             lastTelemetry.set("phase=STREAM elapsedMs=${System.currentTimeMillis() - startedMillis} streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls anchorCount=${poll.optInt("anchorCount", 0)} composerLen=${poll.optInt("composerLen", 0)} composerMarker=${poll.optBoolean("composerHasMarker", false)} sendDisabled=${poll.optBoolean("sendDisabled", true)} msgCount=${poll.optInt("messageCount", 0)} bodyDelta=${poll.optInt("bodyTextLen", 0) - baselineBodyLen} url=${poll.optString("url", "").take(90)}")
                             if (poll.optBoolean("isAuthWall", false)) {

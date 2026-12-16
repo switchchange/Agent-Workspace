@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 37 // v1.7.19 fix Kirim landscape+keyboard: mode compact maxHeight<420dp, sembunyikan banner+tab+baris sekunder (16 Des 2026)
-        versionName = "1.7.19"
+        versionCode = 38 // v1.7.20 auto-approve + desktop UA + popup (16 Des 2026)
+        versionName = "1.7.20"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
