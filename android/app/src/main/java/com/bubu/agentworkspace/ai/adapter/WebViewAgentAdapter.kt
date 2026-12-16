@@ -436,7 +436,10 @@ class WebViewAgentAdapter(
                         // aman re-insert sekali, lalu fail cepat —
                         // jangan bakar 100 detik stream-empty.
                         val ackBodyDelta = ackBodyLen - baselineBodyLen
+                        // replyText terisi = thread berubah walau
+                        // msgCount/bodyLen inspect 0 (Planner 16 Des).
                         val threadUntouched = !anchorSeen && !ackStreaming &&
+                            ackMaxReplyLen == 0 &&
                             ackMsgCount <= baselineMessageCount && ackBodyDelta < 8
                         if (!acked && threadUntouched && attempt < 2) {
                             submitted = false
