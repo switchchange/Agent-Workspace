@@ -188,7 +188,8 @@ class WebViewAgentAdapter(
         // anchor AND the model must start its reply with the ACK
         // token, proving the reply belongs to THIS request.
         val fullPrompt = buildEffectivePrompt(text) +
-            "\n\n[REQ:$marker] Wajib awali baris pertama jawaban persis dengan: [ACK:$marker]"
+            "\n\n[REQ:$marker] Wajib awali baris pertama jawaban persis dengan: [ACK:$marker]" +
+            " dan wajib akhiri baris terakhir jawaban persis dengan: [END:$marker]"
         if (fullPrompt.isBlank()) {
             return AdapterResult(ok = false, error = "empty_prompt")
         }
@@ -462,7 +463,7 @@ class WebViewAgentAdapter(
                             // mid-stream must not stall the relay.
                             sessionManager.scanAutoApprove(webView, agentId)
                             val poll = evalJson(webView, buildInspectJs(marker, scroll = streamPolls % 4 == 0))
-                            lastTelemetry.set("phase=STREAM elapsedMs=${System.currentTimeMillis() - startedMillis} streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls anchorCount=${poll.optInt("anchorCount", 0)} composerLen=${poll.optInt("composerLen", 0)} composerMarker=${poll.optBoolean("composerHasMarker", false)} sendDisabled=${poll.optBoolean("sendDisabled", true)} msgCount=${poll.optInt("messageCount", 0)} bodyDelta=${poll.optInt("bodyTextLen", 0) - baselineBodyLen} rawBodyLen=${poll.optInt("rawBodyLen", 0)} iframeCount=${poll.optInt("iframeCount", 0)} shadowCount=${poll.optInt("shadowCount", 0)} ackInRoots=${poll.optBoolean("ackInRoots", false)} wvHash=${System.identityHashCode(webView)} url=${poll.optString("url", "").take(90)}")
+                            lastTelemetry.set("phase=STREAM elapsedMs=${System.currentTimeMillis() - startedMillis} streamMs=${System.currentTimeMillis() - streamStarted} polls=$streamPolls anchorCount=${poll.optInt("anchorCount", 0)} composerLen=${poll.optInt("composerLen", 0)} composerMarker=${poll.optBoolean("composerHasMarker", false)} sendDisabled=${poll.optBoolean("sendDisabled", true)} msgCount=${poll.optInt("messageCount", 0)} bodyDelta=${poll.optInt("bodyTextLen", 0) - baselineBodyLen} rawBodyLen=${poll.optInt("rawBodyLen", 0)} iframeCount=${poll.optInt("iframeCount", 0)} shadowCount=${poll.optInt("shadowCount", 0)} ackInRoots=${poll.optBoolean("ackInRoots", false)} extractMode=${poll.optString("extractMode", "")} boxLen=${poll.optInt("boxLen", 0)} stopReason=${poll.optString("stopReason", "")} wvHash=${System.identityHashCode(webView)} url=${poll.optString("url", "").take(90)}")
                             if (poll.optBoolean("isAuthWall", false)) {
                                 sessionManager.markNeedsLogin(agentId)
                                 return@withHeadlessWebView fail(startedMillis, "needs_login: sesi berakhir — tekan Buka Sesi Agen")
@@ -686,9 +687,15 @@ class WebViewAgentAdapter(
         }
     }
 
-    private fun cleanReply(raw: String, marker: String): String =
-        raw.replace("[ACK:$marker]", "").replace("[REQ:$marker]", "")
+    private fun cleanReply(raw: String, marker: String): String {
+        // v1.7.22: potong tepat di [END:marker] bila ada, teks UI
+        // sesudah akhir balasan tidak ikut ke mandor.
+        val endIdx = raw.indexOf("[END:$marker]")
+        val cut = if (endIdx >= 0) raw.substring(0, endIdx) else raw
+        return cut.replace("[ACK:$marker]", "").replace("[REQ:$marker]", "")
+            .replace("[END:$marker]", "")
             .replace("[Ref: $marker]", "").replace(marker, "").trim()
+    }
 
     private fun pageClient(onFinished: (() -> Unit)? = null): WebViewClient =
         object : WebViewClient() {
@@ -1175,21 +1182,73 @@ class WebViewAgentAdapter(
             // The [ACK:marker] token only exists in THIS request's
             // reply, so extracting from it in body text is proof of
             // freshness even when anchorCount drops to 0.
+            var extractMode = 'node';
+            var boxLen = 0;
+            var stopReason = '';
             if (!replyText || replyText.indexOf('[ACK:' + marker + ']') < 0) {
-              // v1.7.21: cari ACK juga di teks seluruh root
-              // (desktop DOM tidak selalu kena selector node).
-              var bodyText = nodes.map(function(n){ return n.textContent || ''; }).join('\n') +
-                '\n' + rootsText;
+              // v1.7.22 Carbon low: ACK sebagai jangkar node DOM,
+              // naik ke kontainer pesan terkecil (bounded climb),
+              // jangan iris innerText gabungan seluruh root yang
+              // menyeret sidebar/composer sesudah balasan.
               var ackTag2 = '[ACK:' + marker + ']';
-              var ai2 = bodyText.lastIndexOf(ackTag2);
-              if (ai2 >= 0) {
-                var tail = bodyText.substring(ai2, ai2 + 6000);
-                var nextReq = tail.indexOf('[REQ:', ackTag2.length);
-                if (nextReq > 0) tail = tail.substring(0, nextReq);
-                tail = tail.trim();
-                if (tail.length > 20) { replyText = tail; replySource = 'body-ack'; }
+              var endTag2 = '[END:' + marker + ']';
+              var hitNode = null;
+              for (var rj2 = 0; rj2 < roots.length; rj2++) {
+                try {
+                  var walker = document.createTreeWalker(roots[rj2], NodeFilter.SHOW_TEXT);
+                  var wn;
+                  while ((wn = walker.nextNode())) {
+                    if (wn.nodeValue && wn.nodeValue.indexOf(ackTag2) >= 0 &&
+                        wn.nodeValue.indexOf('[REQ:' + marker + ']') < 0) hitNode = wn;
+                  }
+                } catch (e) {}
+              }
+              if (hitNode && hitNode.parentElement) {
+                var uiTags = { MAIN:1, ASIDE:1, NAV:1, HEADER:1, FOOTER:1, BODY:1, FORM:1 };
+                var box = hitNode.parentElement;
+                stopReason = 'root';
+                while (box && box.parentElement) {
+                  var par = box.parentElement;
+                  if (uiTags[(par.tagName || '').toUpperCase()]) { stopReason = 'ui_tag'; break; }
+                  var parHasUi = false;
+                  try { parHasUi = !!par.querySelector('textarea, [contenteditable="true"], aside, nav, [role="navigation"]'); } catch (e) {}
+                  if (parHasUi) { stopReason = 'has_composer_or_nav'; break; }
+                  var bLen = (box.innerText || box.textContent || '').length;
+                  var pLen = (par.innerText || par.textContent || '').length;
+                  if (bLen > 40 && pLen > bLen * 3 && (pLen - bLen) > 400) { stopReason = 'text_jump'; break; }
+                  box = par;
+                }
+                var boxText = box.innerText || box.textContent || '';
+                boxLen = boxText.length;
+                var aiB = boxText.lastIndexOf(ackTag2);
+                if (aiB >= 0) {
+                  var tailB = boxText.substring(aiB, aiB + 6000);
+                  var endB = tailB.indexOf(endTag2);
+                  if (endB > 0) tailB = tailB.substring(0, endB + endTag2.length);
+                  tailB = tailB.trim();
+                  if (tailB.length > 20) { replyText = tailB; replySource = 'ack-box'; extractMode = 'ack_bounded_box'; }
+                }
+              }
+              if (!replyText || replyText.indexOf(ackTag2) < 0) {
+                // Cadangan terakhir v1.7.21, tetap potong di END.
+                var bodyText = nodes.map(function(n){ return n.textContent || ''; }).join('\n') +
+                  '\n' + rootsText;
+                var ai2 = bodyText.lastIndexOf(ackTag2);
+                if (ai2 >= 0) {
+                  var tail = bodyText.substring(ai2, ai2 + 6000);
+                  var endIdx2 = tail.indexOf(endTag2);
+                  if (endIdx2 > 0) tail = tail.substring(0, endIdx2 + endTag2.length);
+                  var nextReq = tail.indexOf('[REQ:', ackTag2.length);
+                  if (nextReq > 0) tail = tail.substring(0, nextReq);
+                  tail = tail.trim();
+                  if (tail.length > 20) { replyText = tail; replySource = 'body-ack'; extractMode = 'root_concat_legacy'; }
+                }
               }
             }
+            // Potong di END untuk semua sumber tangkapan.
+            var endTagAll = '[END:' + marker + ']';
+            var endAll = replyText.indexOf(endTagAll);
+            if (endAll > 0) replyText = replyText.substring(0, endAll + endTagAll.length).trim();
             var replyCleanForHash = replyText
               .replace('[ACK:' + marker + ']', '')
               .replace('[REQ:' + marker + ']', '')
@@ -1217,6 +1276,7 @@ class WebViewAgentAdapter(
               bodyTextLen: nodes.reduce(function(a,n){ return a + (n.textContent || '').length; }, 0),
               rawBodyLen: rawBodyLen, iframeCount: iframeCount, shadowCount: shadowCount,
               ackInRoots: rootsText.indexOf('[ACK:' + marker + ']') >= 0,
+              extractMode: extractMode, boxLen: boxLen, stopReason: stopReason,
               lastTextLen: lastText.length,
               composerLen: composer ? ((composer.value || composer.textContent || '').length) : 0,
               composerHasMarker: anchorInComposer,

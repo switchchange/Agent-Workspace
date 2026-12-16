@@ -16,8 +16,8 @@ android {
         applicationId = "com.bubu.agentworkspace"
         minSdk = 31
         targetSdk = 35
-        versionCode = 39 // v1.7.21 tangkap balasan shadow/iframe (16 Des 2026)
-        versionName = "1.7.21"
+        versionCode = 40 // v1.7.22 isolasi kontainer ACK, anti bocor sidebar (16 Des 2026)
+        versionName = "1.7.22"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
