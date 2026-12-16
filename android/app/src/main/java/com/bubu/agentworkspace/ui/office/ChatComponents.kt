@@ -9,8 +9,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.defaultMinSize
@@ -210,7 +211,16 @@ fun StickyComposer(
             onInsertTextConsumed()
         }
     }
-    Column(modifier.fillMaxWidth().imePadding().navigationBarsPadding().padding(8.dp)) { // v1.7.17 fix Kirim: composer naik di atas keyboard
+    // v1.7.18 fix Kirim landscape+keyboard (konsultasi Carbon low 16 Des):
+    // adjustResize di manifest sudah menyusutkan window di atas keyboard.
+    // imePadding/navigationBarsPadding v1.7.17 menghitung keyboard sekali
+    // lagi (dobel insets), composer kehabisan tinggi di landscape pendek,
+    // textfield overlap chips dan tombol Kirim ter-clip tidak bisa ditap.
+    // Jadi insets tidak ditambah lagi di sini. Saat keyboard tampil,
+    // baris sekunder (quick prompt, mention, File/Tiket) disembunyikan
+    // sementara supaya baris textfield+Kirim selalu muat utuh.
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    Column(modifier.fillMaxWidth().padding(8.dp)) {
         if (replyingTo != null) {
             Row {
                 Text(if (isIndonesian) "Membalas pesan…" else "Replying to message…", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
@@ -229,7 +239,8 @@ fun StickyComposer(
         }
         // v1.6 Quick Prompt Bar (muse-switcher concept): one tap fills
         // the composer; ✎ edits the capsules (one per line, Label | prompt).
-        Row(
+        // v1.7.18: sembunyi saat keyboard tampil (lihat catatan imeVisible).
+        if (!imeVisible) Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -250,7 +261,7 @@ fun StickyComposer(
                 modifier = Modifier.heightIn(min = 48.dp),
             )
         }
-        if (quickMentions.isNotEmpty()) {
+        if (!imeVisible && quickMentions.isNotEmpty()) {
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -290,7 +301,8 @@ fun StickyComposer(
                 modifier = Modifier.defaultMinSize(minWidth = 64.dp, minHeight = 48.dp).wrapContentWidth(),
             ) { Text(if (isIndonesian) "Kirim" else "Send", maxLines = 1, softWrap = false) }
         }
-        Row(
+        // v1.7.18: baris File/Tiket/dll sembunyi saat keyboard tampil.
+        if (!imeVisible) Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         ) {
             TextButton(onClick = onAttachFile) { Text("📎 File", maxLines = 1) }
